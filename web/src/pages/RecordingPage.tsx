@@ -51,7 +51,12 @@ export function RecordingPage() {
     <div className="watch">
       <div className="container">
         {rec?.playlistUrl ? (
-          <VodPlayer src={rec.playlistUrl} poster={rec.thumbnailUrl} onPlay={() => api.addView(rec.id)} />
+          <VodPlayer
+            src={rec.playlistUrl}
+            poster={rec.thumbnailUrl}
+            aspect={rec.width && rec.height ? rec.width / rec.height : null}
+            onPlay={() => api.addView(rec.id)}
+          />
         ) : (
           <div className="skeleton" style={{ aspectRatio: '16 / 9', borderRadius: 20 }} />
         )}

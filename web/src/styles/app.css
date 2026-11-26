@@ -895,11 +895,14 @@ button {
 }
 
 /* ---------- Player ---------- */
+/* --ar is the video's real aspect ratio, set by the player from the stream
+   (portrait phones send 9:16). The box keeps that shape and never grows taller
+   than the space under the header, so a portrait video is narrow, not a strip. */
 .player {
   position: relative;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: var(--ar, 16 / 9);
   max-height: calc(100dvh - var(--header-h) - 140px);
-  width: 100%;
+  width: min(100%, calc((100dvh - var(--header-h) - 140px) * var(--ar, 16 / 9)));
   margin: 0 auto;
   border-radius: var(--radius-lg);
   overflow: hidden;
@@ -918,6 +921,9 @@ button {
 }
 .player:fullscreen {
   border-radius: 0;
+  aspect-ratio: auto;
+  width: 100%;
+  height: 100%;
   max-height: none;
 }
 .player-poster {
