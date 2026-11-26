@@ -129,10 +129,9 @@ impl Jobs {
         let (width, height, codec) = match source {
             Some(s) => s,
             None => {
-                let max_h = parts.iter().map(|p| p.height.max(p.width.min(p.height))).max().unwrap_or(720);
-                let h = if max_h >= 1000 { 1080 } else { 720 };
-                self.transcode_parts(&raw, &parts, h, &out.join("v0")).await?;
-                (h * 16 / 9, h, high_profile_codec(h).to_string())
+                let (w, h) = canvas_size(&parts);
+                self.transcode_parts(&raw, &parts, (w, h), &out.join("v0")).await?;
+                (w, h, high_profile_codec(w, h).to_string())
             }
         };
 
@@ -157,39 +156,34 @@ impl Jobs {
             return Ok(());
         };
         let out = self.public_dir.join("rec").join(id);
-        let source_height = rec.height.unwrap_or(720) as u32;
         let mut renditions: Vec<Rendition> = serde_json::from_str(&rec.renditions).unwrap_or_default();
         let Some(source) = renditions.first().cloned() else {
             return Ok(());
         };
-        let targets: Vec<(u32, &str, &str)> = [(720, "2800k", "5600k"), (480, "1200k", "2400k"), (360, "700k", "1400k")]
-            .into_iter()
-            .filter(|(h, _, _)| *h + 60 < source_height)
-            .take(2)
-            .collect();
 
         let mut variants = vec![(source.clone(), 0)];
-        for (i, (h, rate, buf)) in targets.iter().enumerate() {
+        for (i, rung) in ladder_rungs(source.width, source.height).into_iter().enumerate() {
             let name = format!("v{}", i + 1);
             let dir = out.join(&name);
             let _ = tokio::fs::remove_dir_all(&dir).await;
             tokio::fs::create_dir_all(&dir).await?;
-            let vf = format!("scale=-2:{h}:flags=bicubic,setsar=1");
+            let vf = format!("{}:flags=bicubic,setsar=1", rung.scale);
             let mut args = vec!["-i".to_string(), out.join("v0/index.m3u8").display().to_string()];
             args.extend(
                 [
                     "-map", "0:v:0", "-map", "0:a:0?", "-vf", &vf, "-c:v", "libx264", "-preset", "veryfast",
-                    "-profile:v", "high", "-crf", "23", "-maxrate", rate, "-bufsize", buf, "-g", "60",
-                    "-keyint_min", "60", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+                    "-profile:v", "high", "-crf", "23", "-maxrate", rung.maxrate, "-bufsize", rung.bufsize, "-g",
+                    "60", "-keyint_min", "60", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a",
+                    "96k",
                 ]
                 .map(String::from),
             );
             args.extend(hls_args(&dir));
-            self.ffmpeg(&args).await.with_context(|| format!("{h}p"))?;
+            self.ffmpeg(&args).await.with_context(|| format!("{}p", rung.short))?;
             let (_, avg, peak) = playlist_stats(&dir).await?;
-            let width = ((h * 16 / 9) + 1) & !1;
+            let (width, height) = rung.size;
             variants.push((
-                Rendition { dir: name, codec: high_profile_codec(*h).into(), width, height: *h, bandwidth: avg },
+                Rendition { dir: name, codec: high_profile_codec(width, height).into(), width, height, bandwidth: avg },
                 peak,
             ));
         }
@@ -202,8 +196,8 @@ impl Jobs {
             &self.db,
             id,
             rec.duration_ms.unwrap_or(0),
-            rec.width.unwrap_or(0) as u32,
-            source_height,
+            rec.width.map_or(source.width, |w| w as u32),
+            rec.height.map_or(source.height, |h| h as u32),
             &renditions,
             rec.has_thumb,
         )
@@ -224,11 +218,12 @@ impl Jobs {
         self.ffmpeg(&args).await
     }
 
-    /// Normalizes every part to the same canvas and codec, then joins them.
+    /// Normalizes every part to the same `canvas` and codec, then joins them.
+    /// Parts of another shape are scaled to fit and padded with black.
     /// Each intermediate is cut to exactly its video duration (audio padded with
     /// silence), so joining cannot drift or truncate; the result is verified.
-    async fn transcode_parts(&self, raw: &Path, parts: &[PartMeta], height: u32, dir: &Path) -> Result<()> {
-        let width = height * 16 / 9;
+    async fn transcode_parts(&self, raw: &Path, parts: &[PartMeta], canvas: (u32, u32), dir: &Path) -> Result<()> {
+        let (width, height) = canvas;
         let tmp = raw.join("tmp");
         let _ = tokio::fs::remove_dir_all(&tmp).await;
         tokio::fs::create_dir_all(&tmp).await?;
@@ -245,7 +240,7 @@ impl Jobs {
             let out = tmp.join(format!("p{i:03}.mp4"));
             let has_audio = self.has_audio(&input).await;
             let video = format!(
-                "[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,\
+                "[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,\
                  pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,setpts=PTS-STARTPTS[v]"
             );
             let graph = if has_audio {
@@ -399,12 +394,81 @@ fn hls_args(dir: &Path) -> Vec<String> {
     v
 }
 
-fn high_profile_codec(height: u32) -> &'static str {
-    match height {
-        h if h >= 1000 => "avc1.640028",
-        h if h >= 700 => "avc1.64001f",
-        _ => "avc1.64001e",
-    }
+/// Frame of short side `short` with the orientation and aspect ratio of a `w×h`
+/// source. The long side is rounded to even exactly like ffmpeg rounds
+/// `scale=-2:N` / `scale=N:-2`, so this is the size ffmpeg will produce.
+/// An unknown (zero) source size counts as 16:9 landscape.
+fn frame_size(w: u32, h: u32, short: u32) -> (u32, u32) {
+    let (w, h) = if w == 0 || h == 0 { (16, 9) } else { (w, h) };
+    let (src_long, src_short) = (u64::from(w.max(h)), u64::from(w.min(h)));
+    // av_rescale(short, src_long, src_short * 2) * 2, rounding half up.
+    let long = ((u64::from(short) * src_long + src_short) / (2 * src_short) * 2) as u32;
+    if w >= h { (long, short) } else { (short, long) }
+}
+
+/// Canvas that all parts of a transcoded recording share. Its shape is that of
+/// the part covering most of the recording (the longest; the largest when
+/// durations are unknown), so a portrait broadcast stays portrait. Its short side
+/// is 1080 if any part is Full HD, else 720.
+fn canvas_size(parts: &[PartMeta]) -> (u32, u32) {
+    let known = || parts.iter().filter(|p| p.width > 0 && p.height > 0);
+    let main = known()
+        .max_by_key(|p| (p.last_ms.saturating_sub(p.first_ms), u64::from(p.width) * u64::from(p.height)));
+    let sharpest = known().map(|p| p.width.min(p.height)).max().unwrap_or(720);
+    let short = if sharpest >= 1000 { 1080 } else { 720 };
+    main.map_or(frame_size(16, 9, short), |p| frame_size(p.width, p.height, short))
+}
+
+/// A lower quality made by `ladder`.
+#[derive(Debug, PartialEq)]
+struct Rung {
+    /// Short side: the "720" of 720p, whichever way the video is turned.
+    short: u32,
+    /// Output width × height, as written to the master playlist.
+    size: (u32, u32),
+    /// ffmpeg scale filter that produces `size` and keeps the aspect ratio.
+    scale: String,
+    maxrate: &'static str,
+    bufsize: &'static str,
+}
+
+/// Up to two lower qualities (720/480/360 by the short side) clearly below a
+/// `w×h` source. Portrait sources are scaled by width so they stay portrait.
+fn ladder_rungs(w: u32, h: u32) -> Vec<Rung> {
+    let source_short = if w == 0 || h == 0 { 720 } else { w.min(h) };
+    [(720, "2800k", "5600k"), (480, "1200k", "2400k"), (360, "700k", "1400k")]
+        .into_iter()
+        .filter(|(short, _, _)| short + 60 < source_short)
+        .take(2)
+        .map(|(short, maxrate, bufsize)| Rung {
+            short,
+            size: frame_size(w, h, short),
+            scale: if w >= h { format!("scale=-2:{short}") } else { format!("scale={short}:-2") },
+            maxrate,
+            bufsize,
+        })
+        .collect()
+}
+
+/// RFC 6381 string for H.264 High at the lowest level that fits `w×h` at 30 fps,
+/// the level libx264 picks by itself. Portrait and landscape of the same size
+/// get the same level.
+fn high_profile_codec(w: u32, h: u32) -> &'static str {
+    let (mb_w, mb_h) = (u64::from(w.div_ceil(16)), u64::from(h.div_ceil(16)));
+    let mbs = mb_w * mb_h;
+    // (max frame size in macroblocks, max macroblocks per second, codec) per level.
+    const LEVELS: [(u64, u64, &str); 6] = [
+        (1_620, 40_500, "avc1.64001e"),   // 3.0
+        (3_600, 108_000, "avc1.64001f"),  // 3.1
+        (5_120, 216_000, "avc1.640020"),  // 3.2
+        (8_192, 245_760, "avc1.640028"),  // 4.0
+        (8_704, 522_240, "avc1.64002a"),  // 4.2
+        (22_080, 589_824, "avc1.640032"), // 5.0
+    ];
+    LEVELS
+        .iter()
+        .find(|(fs, mbps, _)| mbs <= *fs && mbs * 30 <= *mbps && mb_w.max(mb_h).pow(2) <= 8 * fs)
+        .map_or("avc1.640033", |l| l.2)
 }
 
 /// Duration (ms), average and peak bitrate of an HLS rendition.
@@ -453,4 +517,86 @@ async fn write_master(out: &Path, variants: &[(Rendition, u64)]) -> Result<()> {
     tokio::fs::write(&tmp, m).await?;
     tokio::fs::rename(tmp, out.join("master.m3u8")).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(width: u32, height: u32, first_ms: u64, last_ms: u64) -> PartMeta {
+        PartMeta { file: "part-001.mkv".into(), codec: "vp8".into(), codec_string: None, width, height, first_ms, last_ms }
+    }
+
+    fn sizes(w: u32, h: u32) -> Vec<(u32, u32)> {
+        ladder_rungs(w, h).into_iter().map(|r| r.size).collect()
+    }
+
+    #[test]
+    fn frame_size_keeps_shape_and_rounds_like_ffmpeg() {
+        // 16:9
+        assert_eq!(frame_size(1920, 1080, 720), (1280, 720));
+        assert_eq!(frame_size(1920, 1080, 480), (854, 480)); // 853.3 -> 854, as scale=-2:480
+        assert_eq!(frame_size(1280, 720, 360), (640, 360));
+        // 9:16 phone held upright
+        assert_eq!(frame_size(720, 1280, 720), (720, 1280));
+        assert_eq!(frame_size(1080, 1920, 720), (720, 1280));
+        assert_eq!(frame_size(1080, 1920, 480), (480, 854));
+        assert_eq!(frame_size(720, 1280, 360), (360, 640));
+        // 4:3
+        assert_eq!(frame_size(640, 480, 720), (960, 720));
+        assert_eq!(frame_size(1440, 1080, 480), (640, 480));
+        assert_eq!(frame_size(480, 640, 360), (360, 480));
+        // Unknown size falls back to 16:9 landscape.
+        assert_eq!(frame_size(0, 0, 720), (1280, 720));
+    }
+
+    #[test]
+    fn canvas_follows_the_main_part() {
+        // Portrait broadcast: no more 1920x1080 canvas with burned-in pillarbox.
+        assert_eq!(canvas_size(&[part(720, 1280, 0, 60_000)]), (720, 1280));
+        assert_eq!(canvas_size(&[part(1080, 1920, 0, 60_000)]), (1080, 1920));
+        assert_eq!(canvas_size(&[part(1280, 720, 0, 60_000)]), (1280, 720));
+        assert_eq!(canvas_size(&[part(1920, 1080, 0, 60_000)]), (1920, 1080));
+        assert_eq!(canvas_size(&[part(640, 480, 0, 60_000)]), (960, 720));
+        // Phone rotated: the longer part decides, the other is fitted into it.
+        assert_eq!(canvas_size(&[part(1280, 720, 0, 5_000), part(720, 1280, 5_000, 600_000)]), (720, 1280));
+        assert_eq!(canvas_size(&[part(1280, 720, 0, 600_000), part(720, 1280, 600_000, 605_000)]), (1280, 720));
+        // A Full HD part lifts the whole recording to a 1080 short side.
+        assert_eq!(canvas_size(&[part(720, 1280, 0, 600_000), part(1920, 1080, 600_000, 605_000)]), (1080, 1920));
+        // Durations unknown (parts rebuilt from files): the largest part decides.
+        assert_eq!(canvas_size(&[part(640, 360, 0, 0), part(720, 1280, 0, 0)]), (720, 1280));
+        // Nothing known: 16:9 at 720.
+        assert_eq!(canvas_size(&[part(0, 0, 0, 0)]), (1280, 720));
+    }
+
+    #[test]
+    fn ladder_picks_rungs_by_short_side() {
+        assert_eq!(sizes(1920, 1080), [(1280, 720), (854, 480)]);
+        assert_eq!(sizes(1280, 720), [(854, 480), (640, 360)]);
+        assert_eq!(sizes(1080, 1920), [(720, 1280), (480, 854)]);
+        assert_eq!(sizes(720, 1280), [(480, 854), (360, 640)]);
+        assert_eq!(sizes(1440, 1080), [(960, 720), (640, 480)]);
+        assert_eq!(sizes(960, 720), [(640, 480), (480, 360)]);
+        assert_eq!(sizes(640, 480), [(480, 360)]);
+        assert!(sizes(640, 360).is_empty());
+
+        let portrait = ladder_rungs(720, 1280);
+        assert_eq!(portrait[0].scale, "scale=480:-2");
+        assert_eq!(portrait[0].short, 480);
+        assert_eq!(portrait[0].maxrate, "1200k");
+        assert_eq!(ladder_rungs(1280, 720)[0].scale, "scale=-2:480");
+    }
+
+    #[test]
+    fn codec_level_depends_on_frame_area_not_orientation() {
+        assert_eq!(high_profile_codec(640, 360), "avc1.64001e");
+        assert_eq!(high_profile_codec(854, 480), "avc1.64001f"); // 1620 MB × 30 fps is over level 3.0
+        assert_eq!(high_profile_codec(480, 854), "avc1.64001f");
+        assert_eq!(high_profile_codec(1280, 720), "avc1.64001f");
+        assert_eq!(high_profile_codec(720, 1280), "avc1.64001f");
+        assert_eq!(high_profile_codec(960, 720), "avc1.64001f");
+        assert_eq!(high_profile_codec(1920, 1080), "avc1.640028");
+        assert_eq!(high_profile_codec(1080, 1920), "avc1.640028");
+        assert_eq!(high_profile_codec(1440, 1080), "avc1.640028");
+    }
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { api } from '../api/client'
 import type { StreamInfo } from '../api/types'
+import { qualityLabel } from '../lib/aspect'
 import { formatBitrate, formatDuration } from '../lib/format'
 import { Icon } from '../lib/icons'
 import { useViewerCount } from '../lib/live'
@@ -298,7 +299,7 @@ export function Studio() {
       {state === 'live' && stats && (
         <div className={`studio-health ${stats.health}`}>
           <span className="dot" />
-          {healthLabel[stats.health]} · {stats.height ? `${stats.height}p` : ''} · {formatBitrate(stats.bitrate)}
+          {healthLabel[stats.health]} · {qualityLabel(stats.width, stats.height)} · {formatBitrate(stats.bitrate)}
           {stats.layers > 1 ? ` · ${stats.layers} слоя` : ''}
         </div>
       )}
