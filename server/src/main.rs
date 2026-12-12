@@ -35,7 +35,10 @@ async fn main() -> Result<()> {
         let mut code = String::new();
         std::io::stdin().read_to_string(&mut code)?;
         let code = code.trim();
-        anyhow::ensure!(code.chars().count() >= 12, "код должен быть не короче 12 символов");
+        anyhow::ensure!(
+            code.chars().count() >= 12,
+            "код должен быть не короче 12 символов"
+        );
         eprintln!("Добавьте эту строку в .env:");
         println!("ADMIN_CODE_HASH='{}'", auth::hash_code(code)?);
         return Ok(());
@@ -51,12 +54,33 @@ async fn main() -> Result<()> {
              только от прокси на этом же сервере"
         );
     }
-    for dir in [config.data_dir.clone(), config.raw_dir(), config.public_dir()] {
+    if config.allowed_origins.is_empty() {
+        if config.cookie_secure {
+            tracing::warn!(
+                "ALLOWED_ORIGINS и DOMAIN не заданы: запросы администрации не проверяются на источник. \
+                 Укажите ALLOWED_ORIGINS=https://ваш-домен в .env"
+            );
+        }
+    } else {
+        tracing::info!(origins = ?config.allowed_origins, "разрешённые источники запросов администрации");
+    }
+    for dir in [
+        config.data_dir.clone(),
+        config.raw_dir(),
+        config.public_dir(),
+    ] {
         std::fs::create_dir_all(&dir).with_context(|| format!("создание {}", dir.display()))?;
     }
-    let db = db::connect(&config.db_path()).await.context("база данных")?;
+    let db = db::connect(&config.db_path())
+        .await
+        .context("база данных")?;
     let hub = Arc::new(Hub::default());
-    let jobs = Jobs::new(db.clone(), config.raw_dir(), config.public_dir(), hub.clone());
+    let jobs = Jobs::new(
+        db.clone(),
+        config.raw_dir(),
+        config.public_dir(),
+        hub.clone(),
+    );
 
     // Anything that was live when the server stopped is closed and its recording processed.
     for rec in db::recover_after_restart(&db).await? {
@@ -79,11 +103,16 @@ async fn main() -> Result<()> {
 
     let sfu = state.sfu.clone();
     let app = api::router(state);
-    let listener = tokio::net::TcpListener::bind(config.http_addr).await.context("HTTP порт")?;
+    let listener = tokio::net::TcpListener::bind(config.http_addr)
+        .await
+        .context("HTTP порт")?;
     tracing::info!("HTTP: http://{}", config.http_addr);
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     // Close broadcasts so recorders flush their files; give the event handler a moment.
     sfu.shutdown().await;
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -97,7 +126,8 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let term = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
             s.recv().await;
         }
     };

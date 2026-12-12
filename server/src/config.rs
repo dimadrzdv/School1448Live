@@ -15,7 +15,8 @@ pub struct Config {
     pub web_dir: Option<PathBuf>,
     /// Argon2id PHC hash of the admin secret code.
     pub admin_code_hash: String,
-    /// Allowed browser origins for admin requests (exact match). Empty = no check.
+    /// Allowed browser origins for admin requests (exact match). Without ALLOWED_ORIGINS,
+    /// the site addresses Caddy serves (DOMAIN, LOCAL_HTTPS_HOST). Empty = no check.
     pub allowed_origins: Vec<String>,
     /// Whether the session cookie gets the `Secure` flag.
     pub cookie_secure: bool,
@@ -49,16 +50,21 @@ impl Config {
             .parse()
             .context("HTTP_ADDR")?;
         // Absolute, so paths handed to ffmpeg (concat lists) resolve correctly.
-        let data_dir = std::path::absolute(PathBuf::from(var_or("DATA_DIR", "./data")))
-            .context("DATA_DIR")?;
-        let web_dir = env::var("WEB_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+        let data_dir =
+            std::path::absolute(PathBuf::from(var_or("DATA_DIR", "./data"))).context("DATA_DIR")?;
+        let web_dir = env::var("WEB_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
         let admin_code_hash = match (env::var("ADMIN_CODE_HASH"), env::var("ADMIN_CODE")) {
             (Ok(h), _) if !h.trim().is_empty() => {
                 // Tolerate quotes copied from .env along with the value.
                 let h = h.trim().trim_matches('\'').trim_matches('"').to_string();
                 if !crate::auth::is_valid_hash(&h) {
-                    bail!("ADMIN_CODE_HASH повреждён: получите новый командой `schoollive hash-code`");
+                    bail!(
+                        "ADMIN_CODE_HASH повреждён: получите новый командой `schoollive hash-code`"
+                    );
                 }
                 h
             }
@@ -72,21 +78,27 @@ impl Config {
             _ => bail!("Не задан ADMIN_CODE_HASH (или ADMIN_CODE для разработки)"),
         };
 
-        let allowed_origins = env::var("ALLOWED_ORIGINS")
+        let mut allowed_origins = env::var("ALLOWED_ORIGINS")
             .unwrap_or_default()
             .split(',')
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
+        if allowed_origins.is_empty() {
+            // Same .env as Caddy: the site's own addresses are the only legitimate origins.
+            allowed_origins = site_origins(
+                env::var("DOMAIN").ok().as_deref(),
+                env::var("LOCAL_HTTPS_HOST").ok().as_deref(),
+            );
+        }
 
         let cookie_secure = bool_var("COOKIE_SECURE", true);
         let trust_proxy = bool_var("TRUST_PROXY", false);
 
         let lan_ip = match env::var("MEDIA_LAN_IP").ok().filter(|s| !s.is_empty()) {
             Some(s) => s.parse().context("MEDIA_LAN_IP")?,
-            None => detect_lan_ip().context(
-                "Не удалось определить IP локальной сети, задайте MEDIA_LAN_IP",
-            )?,
+            None => detect_lan_ip()
+                .context("Не удалось определить IP локальной сети, задайте MEDIA_LAN_IP")?,
         };
         let public_ip = match env::var("MEDIA_PUBLIC_IP").ok().filter(|s| !s.is_empty()) {
             Some(s) => Some(s.parse().context("MEDIA_PUBLIC_IP")?),
@@ -134,8 +146,31 @@ impl Config {
     }
 }
 
+/// Browser origins of the addresses Caddy serves the site at (`https://` unless given).
+fn site_origins(domain: Option<&str>, local_host: Option<&str>) -> Vec<String> {
+    [domain, local_host]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            let origin = if h.contains("://") {
+                h.to_string()
+            } else {
+                format!("https://{h}")
+            };
+            // Browsers leave the default port out of Origin.
+            let origin = origin.trim_end_matches('/');
+            origin.strip_suffix(":443").unwrap_or(origin).to_string()
+        })
+        .collect()
+}
+
 fn var_or(name: &str, default: &str) -> String {
-    env::var(name).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string())
+    env::var(name)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
 }
 
 fn bool_var(name: &str, default: bool) -> bool {
@@ -151,4 +186,35 @@ fn detect_lan_ip() -> Result<IpAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect("8.8.8.8:80")?;
     Ok(socket.local_addr()?.ip())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_default_to_the_site_addresses() {
+        assert_eq!(
+            site_origins(Some("live.example.ru"), None),
+            ["https://live.example.ru"]
+        );
+        assert_eq!(
+            site_origins(Some(" live.example.ru "), Some("192.168.1.10")),
+            ["https://live.example.ru", "https://192.168.1.10"]
+        );
+        assert_eq!(
+            site_origins(Some("https://live.example.ru/"), None),
+            ["https://live.example.ru"]
+        );
+        assert_eq!(
+            site_origins(Some("live.example.ru:443"), None),
+            ["https://live.example.ru"]
+        );
+        assert_eq!(
+            site_origins(Some("live.example.ru:8443"), None),
+            ["https://live.example.ru:8443"]
+        );
+        assert!(site_origins(Some(""), None).is_empty());
+        assert!(site_origins(None, None).is_empty());
+    }
 }

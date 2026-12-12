@@ -10,14 +10,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use super::recorder::{PartMeta, RecordingMeta};
 use crate::db::{self, Db, Rendition};
 use crate::hub::Hub;
 
 const MAX_ATTEMPTS: i64 = 3;
+/// ffmpeg reports progress about twice a second, however long the job; this long
+/// without a report means it hangs, and the whole queue would wait behind it.
+const FFMPEG_STALL: Duration = Duration::from_secs(5 * 60);
+/// ffprobe reads at most every packet of one recording (seconds even for hours).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone)]
 pub struct Jobs {
@@ -75,14 +82,21 @@ impl Jobs {
                             let retry = job.attempts < MAX_ATTEMPTS;
                             let _ = db::finish_job(&self.db, job.id, Some(&msg), retry).await;
                             if !retry && job.kind == "finalize" {
-                                let _ = db::set_recording_status(&self.db, &job.recording_id, "failed", Some(&msg)).await;
+                                let _ = db::set_recording_status(
+                                    &self.db,
+                                    &job.recording_id,
+                                    "failed",
+                                    Some(&msg),
+                                )
+                                .await;
                             }
                         }
                     }
                     self.hub.archive_changed();
                 }
                 Ok(None) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(60), self.notify.notified()).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(60), self.notify.notified()).await;
                 }
                 Err(e) => {
                     tracing::error!("очередь задач: {e:#}");
@@ -102,7 +116,10 @@ impl Jobs {
         if parts.is_empty() {
             // Nothing was recorded (the camera never connected): no archive entry.
             tracing::info!(recording = %id, "запись пуста, удаляю");
-            sqlx::query("DELETE FROM recordings WHERE id = ?").bind(id).execute(&self.db).await?;
+            sqlx::query("DELETE FROM recordings WHERE id = ?")
+                .bind(id)
+                .execute(&self.db)
+                .await?;
             let _ = tokio::fs::remove_dir_all(&raw).await;
             return Ok(());
         }
@@ -117,7 +134,13 @@ impl Jobs {
             match self.remux(&raw.join(&parts[0].file), &out.join("v0")).await {
                 Ok(()) => {
                     let p = &parts[0];
-                    source = Some((p.width, p.height, p.codec_string.clone().unwrap_or_else(|| "avc1.42e01f".into())));
+                    source = Some((
+                        p.width,
+                        p.height,
+                        p.codec_string
+                            .clone()
+                            .unwrap_or_else(|| "avc1.42e01f".into()),
+                    ));
                 }
                 Err(e) => {
                     tracing::warn!("remux не удался, перекодирую: {e:#}");
@@ -130,17 +153,32 @@ impl Jobs {
             Some(s) => s,
             None => {
                 let (w, h) = canvas_size(&parts);
-                self.transcode_parts(&raw, &parts, (w, h), &out.join("v0")).await?;
+                self.transcode_parts(&raw, &parts, (w, h), &out.join("v0"))
+                    .await?;
                 (w, h, high_profile_codec(w, h).to_string())
             }
         };
 
         let (duration_ms, avg, peak) = playlist_stats(&out.join("v0")).await?;
         let has_thumb = self.thumbnail(&out, duration_ms).await.is_ok();
-        let renditions =
-            vec![Rendition { dir: "v0".into(), codec, width, height, bandwidth: avg.max(1) }];
+        let renditions = vec![Rendition {
+            dir: "v0".into(),
+            codec,
+            width,
+            height,
+            bandwidth: avg.max(1),
+        }];
         write_master(&out, &[(renditions[0].clone(), peak)]).await?;
-        db::set_recording_media(&self.db, id, duration_ms as i64, width, height, &renditions, has_thumb).await?;
+        db::set_recording_media(
+            &self.db,
+            id,
+            duration_ms as i64,
+            width,
+            height,
+            &renditions,
+            has_thumb,
+        )
+        .await?;
         db::set_recording_status(&self.db, id, "ready", None).await?;
         db::enqueue_job(&self.db, id, "ladder").await?;
         // The HLS copy is now the source of truth.
@@ -156,34 +194,75 @@ impl Jobs {
             return Ok(());
         };
         let out = self.public_dir.join("rec").join(id);
-        let mut renditions: Vec<Rendition> = serde_json::from_str(&rec.renditions).unwrap_or_default();
+        let mut renditions: Vec<Rendition> =
+            serde_json::from_str(&rec.renditions).unwrap_or_default();
         let Some(source) = renditions.first().cloned() else {
             return Ok(());
         };
 
         let mut variants = vec![(source.clone(), 0)];
-        for (i, rung) in ladder_rungs(source.width, source.height).into_iter().enumerate() {
+        for (i, rung) in ladder_rungs(source.width, source.height)
+            .into_iter()
+            .enumerate()
+        {
             let name = format!("v{}", i + 1);
             let dir = out.join(&name);
             let _ = tokio::fs::remove_dir_all(&dir).await;
             tokio::fs::create_dir_all(&dir).await?;
             let vf = format!("{}:flags=bicubic,setsar=1", rung.scale);
-            let mut args = vec!["-i".to_string(), out.join("v0/index.m3u8").display().to_string()];
+            let mut args = vec![
+                "-i".to_string(),
+                out.join("v0/index.m3u8").display().to_string(),
+            ];
             args.extend(
                 [
-                    "-map", "0:v:0", "-map", "0:a:0?", "-vf", &vf, "-c:v", "libx264", "-preset", "veryfast",
-                    "-profile:v", "high", "-crf", "23", "-maxrate", rung.maxrate, "-bufsize", rung.bufsize, "-g",
-                    "60", "-keyint_min", "60", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0?",
+                    "-vf",
+                    &vf,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-profile:v",
+                    "high",
+                    "-crf",
+                    "23",
+                    "-maxrate",
+                    rung.maxrate,
+                    "-bufsize",
+                    rung.bufsize,
+                    "-g",
+                    "60",
+                    "-keyint_min",
+                    "60",
+                    "-sc_threshold",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
                     "96k",
                 ]
                 .map(String::from),
             );
             args.extend(hls_args(&dir));
-            self.ffmpeg(&args).await.with_context(|| format!("{}p", rung.short))?;
+            self.ffmpeg(&args)
+                .await
+                .with_context(|| format!("{}p", rung.short))?;
             let (_, avg, peak) = playlist_stats(&dir).await?;
             let (width, height) = rung.size;
             variants.push((
-                Rendition { dir: name, codec: high_profile_codec(width, height).into(), width, height, bandwidth: avg },
+                Rendition {
+                    dir: name,
+                    codec: high_profile_codec(width, height).into(),
+                    width,
+                    height,
+                    bandwidth: avg,
+                },
                 peak,
             ));
         }
@@ -209,8 +288,20 @@ impl Jobs {
         let mut args = vec!["-i".to_string(), input.display().to_string()];
         args.extend(
             [
-                "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-ac", "2",
-                "-af", "aresample=async=1000",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-ac",
+                "2",
+                "-af",
+                "aresample=async=1000",
             ]
             .map(String::from),
         );
@@ -222,7 +313,13 @@ impl Jobs {
     /// Parts of another shape are scaled to fit and padded with black.
     /// Each intermediate is cut to exactly its video duration (audio padded with
     /// silence), so joining cannot drift or truncate; the result is verified.
-    async fn transcode_parts(&self, raw: &Path, parts: &[PartMeta], canvas: (u32, u32), dir: &Path) -> Result<()> {
+    async fn transcode_parts(
+        &self,
+        raw: &Path,
+        parts: &[PartMeta],
+        canvas: (u32, u32),
+        dir: &Path,
+    ) -> Result<()> {
         let (width, height) = canvas;
         let tmp = raw.join("tmp");
         let _ = tokio::fs::remove_dir_all(&tmp).await;
@@ -254,24 +351,62 @@ impl Jobs {
             }
             args.extend(
                 [
-                    "-filter_complex", &graph, "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset",
-                    "veryfast", "-profile:v", "high", "-crf", "21", "-maxrate", "6M", "-bufsize", "12M", "-g", "60",
-                    "-keyint_min", "60", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
-                    "-ar", "48000", "-ac", "2", "-t",
+                    "-filter_complex",
+                    &graph,
+                    "-map",
+                    "[v]",
+                    "-map",
+                    "[a]",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-profile:v",
+                    "high",
+                    "-crf",
+                    "21",
+                    "-maxrate",
+                    "6M",
+                    "-bufsize",
+                    "12M",
+                    "-g",
+                    "60",
+                    "-keyint_min",
+                    "60",
+                    "-sc_threshold",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "160k",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-t",
                 ]
                 .map(String::from),
             );
             args.push(format!("{duration:.3}"));
             args.push(out.display().to_string());
-            self.ffmpeg(&args).await.with_context(|| format!("перекодирование {}", part.file))?;
-            list.push_str(&format!("file '{}'\n", out.display().to_string().replace('\'', "'\\''")));
+            self.ffmpeg(&args)
+                .await
+                .with_context(|| format!("перекодирование {}", part.file))?;
+            list.push_str(&format!(
+                "file '{}'\n",
+                out.display().to_string().replace('\'', "'\\''")
+            ));
         }
         if list.is_empty() {
             bail!("ни в одной части нет видео");
         }
         let list_path = tmp.join("list.txt");
         tokio::fs::write(&list_path, list).await?;
-        let mut args = ["-f", "concat", "-safe", "0", "-i"].map(String::from).to_vec();
+        let mut args = ["-f", "concat", "-safe", "0", "-i"]
+            .map(String::from)
+            .to_vec();
         args.push(list_path.display().to_string());
         args.extend(["-c", "copy"].map(String::from));
         args.extend(hls_args(dir));
@@ -288,14 +423,26 @@ impl Jobs {
 
     async fn video_duration(&self, input: &Path) -> Option<f64> {
         // Last video packet time; live Matroska files have no duration header.
-        let out = Command::new(&self.ffprobe)
-            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0"])
-            .arg(input)
-            .output()
-            .await
-            .ok()?;
+        let out = self
+            .probe(
+                &[
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "packet=pts_time",
+                    "-of",
+                    "csv=p=0",
+                ],
+                input,
+            )
+            .await?;
         let text = String::from_utf8_lossy(&out.stdout);
-        let times: Vec<f64> = text.lines().filter_map(|l| l.trim().trim_end_matches(',').parse().ok()).collect();
+        let times: Vec<f64> = text
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+            .collect();
         let first = times.iter().cloned().fold(f64::INFINITY, f64::min);
         let last = times.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         (times.len() > 1).then(|| last - first + 1.0 / 30.0)
@@ -304,7 +451,10 @@ impl Jobs {
     async fn thumbnail(&self, out: &Path, duration_ms: u64) -> Result<()> {
         let at = ((duration_ms as f64 / 1000.0) * 0.1).clamp(0.0, 30.0);
         let mut args = vec!["-ss".to_string(), format!("{at:.2}")];
-        args.extend(["-i".to_string(), out.join("v0/index.m3u8").display().to_string()]);
+        args.extend([
+            "-i".to_string(),
+            out.join("v0/index.m3u8").display().to_string(),
+        ]);
         args.extend(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"].map(String::from));
         args.push(out.join("thumb.jpg").display().to_string());
         self.ffmpeg(&args).await
@@ -324,15 +474,24 @@ impl Jobs {
         files.sort();
         let mut parts = Vec::new();
         for file in files {
-            let out = Command::new(&self.ffprobe)
-                .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0"])
-                .arg(raw.join(&file))
-                .output()
-                .await;
-            let Ok(out) = out else { continue };
+            let args = [
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height",
+                "-of",
+                "csv=p=0",
+            ];
+            let Some(out) = self.probe(&args, &raw.join(&file)).await else {
+                continue;
+            };
             let text = String::from_utf8_lossy(&out.stdout);
             let mut f = text.trim().split(',');
-            let (Some(codec), Some(w), Some(h)) = (f.next(), f.next(), f.next()) else { continue };
+            let (Some(codec), Some(w), Some(h)) = (f.next(), f.next(), f.next()) else {
+                continue;
+            };
             parts.push(PartMeta {
                 file,
                 codec: codec.to_string(),
@@ -347,45 +506,141 @@ impl Jobs {
     }
 
     async fn has_audio(&self, input: &Path) -> bool {
-        let output = Command::new(&self.ffprobe)
-            .args(["-v", "error", "-select_streams", "a", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+        let args = [
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "csv=p=0",
+        ];
+        match self.probe(&args, input).await {
+            Some(o) => {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+                    > 0
+            }
+            None => false,
+        }
+    }
+
+    /// Runs ffprobe on one file; `None` if it fails to start or takes too long (killed).
+    async fn probe(&self, args: &[&str], input: &Path) -> Option<std::process::Output> {
+        let mut cmd = Command::new(&self.ffprobe);
+        cmd.args(args)
             .arg(input)
-            .output()
-            .await;
-        match output {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().unwrap_or(0) > 0,
-            Err(_) => false,
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        match timeout(PROBE_TIMEOUT, cmd.output()).await {
+            Ok(out) => out.ok(),
+            Err(_) => {
+                tracing::warn!(file = %input.display(), "ffprobe завис, остановлен");
+                None
+            }
         }
     }
 
     async fn ffmpeg(&self, args: &[String]) -> Result<()> {
-        let mut cmd = if cfg!(unix) {
-            let mut c = Command::new("nice");
-            c.args(["-n", "10"]).arg(&self.ffmpeg);
-            c
-        } else {
-            Command::new(&self.ffmpeg)
-        };
-        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let output = cmd.output().await.context("ffmpeg не запустился (установлен ли ffmpeg?)")?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let tail: String = err.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-            bail!("ffmpeg: {tail}");
-        }
-        Ok(())
+        run_ffmpeg(&self.ffmpeg, args, FFMPEG_STALL).await
     }
+}
+
+/// Runs ffmpeg at low priority. It must keep reporting progress: one that stays silent
+/// for `stall` is killed, so a hung process cannot block the queue for good.
+async fn run_ffmpeg(program: &str, args: &[String], stall: Duration) -> Result<()> {
+    let mut cmd = if cfg!(unix) {
+        let mut c = Command::new("nice");
+        c.args(["-n", "10"]).arg(program);
+        c
+    } else {
+        Command::new(program)
+    };
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+    ])
+    .args(args)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .context("ffmpeg не запустился (установлен ли ffmpeg?)")?;
+    let stdout = child.stdout.take().context("ffmpeg stdout")?;
+    let mut stderr = child.stderr.take().context("ffmpeg stderr")?;
+    // Errors are collected on the side so a full pipe can never stall ffmpeg itself.
+    let errors = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf).await;
+        buf
+    });
+    let mut progress = BufReader::new(stdout).lines();
+    loop {
+        match timeout(stall, progress.next_line()).await {
+            Ok(Ok(Some(_))) => {}
+            // Output closed: ffmpeg is exiting.
+            Ok(Ok(None) | Err(_)) => break,
+            Err(_) => {
+                let _ = child.kill().await;
+                errors.abort();
+                bail!(
+                    "ffmpeg завис: нет прогресса {} с, остановлен",
+                    stall.as_secs()
+                );
+            }
+        }
+    }
+    let status = match timeout(stall, child.wait()).await {
+        Ok(status) => status.context("ffmpeg")?,
+        Err(_) => {
+            let _ = child.kill().await;
+            bail!("ffmpeg не завершился, остановлен");
+        }
+    };
+    if !status.success() {
+        let err = errors.await.unwrap_or_default();
+        let err = String::from_utf8_lossy(&err);
+        let tail: String = err
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("ffmpeg: {tail}");
+    }
+    Ok(())
 }
 
 fn hls_args(dir: &Path) -> Vec<String> {
     let mut v = [
-        "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4",
-        "-hls_fmp4_init_filename", "init.mp4", "-hls_flags", "independent_segments", "-hls_segment_filename",
+        "-f",
+        "hls",
+        "-hls_time",
+        "4",
+        "-hls_playlist_type",
+        "vod",
+        "-hls_segment_type",
+        "fmp4",
+        "-hls_fmp4_init_filename",
+        "init.mp4",
+        "-hls_flags",
+        "independent_segments",
+        "-hls_segment_filename",
     ]
     .map(String::from)
     .to_vec();
@@ -412,11 +667,17 @@ fn frame_size(w: u32, h: u32, short: u32) -> (u32, u32) {
 /// is 1080 if any part is Full HD, else 720.
 fn canvas_size(parts: &[PartMeta]) -> (u32, u32) {
     let known = || parts.iter().filter(|p| p.width > 0 && p.height > 0);
-    let main = known()
-        .max_by_key(|p| (p.last_ms.saturating_sub(p.first_ms), u64::from(p.width) * u64::from(p.height)));
+    let main = known().max_by_key(|p| {
+        (
+            p.last_ms.saturating_sub(p.first_ms),
+            u64::from(p.width) * u64::from(p.height),
+        )
+    });
     let sharpest = known().map(|p| p.width.min(p.height)).max().unwrap_or(720);
     let short = if sharpest >= 1000 { 1080 } else { 720 };
-    main.map_or(frame_size(16, 9, short), |p| frame_size(p.width, p.height, short))
+    main.map_or(frame_size(16, 9, short), |p| {
+        frame_size(p.width, p.height, short)
+    })
 }
 
 /// A lower quality made by `ladder`.
@@ -436,18 +697,26 @@ struct Rung {
 /// `w×h` source. Portrait sources are scaled by width so they stay portrait.
 fn ladder_rungs(w: u32, h: u32) -> Vec<Rung> {
     let source_short = if w == 0 || h == 0 { 720 } else { w.min(h) };
-    [(720, "2800k", "5600k"), (480, "1200k", "2400k"), (360, "700k", "1400k")]
-        .into_iter()
-        .filter(|(short, _, _)| short + 60 < source_short)
-        .take(2)
-        .map(|(short, maxrate, bufsize)| Rung {
-            short,
-            size: frame_size(w, h, short),
-            scale: if w >= h { format!("scale=-2:{short}") } else { format!("scale={short}:-2") },
-            maxrate,
-            bufsize,
-        })
-        .collect()
+    [
+        (720, "2800k", "5600k"),
+        (480, "1200k", "2400k"),
+        (360, "700k", "1400k"),
+    ]
+    .into_iter()
+    .filter(|(short, _, _)| short + 60 < source_short)
+    .take(2)
+    .map(|(short, maxrate, bufsize)| Rung {
+        short,
+        size: frame_size(w, h, short),
+        scale: if w >= h {
+            format!("scale=-2:{short}")
+        } else {
+            format!("scale={short}:-2")
+        },
+        maxrate,
+        bufsize,
+    })
+    .collect()
 }
 
 /// RFC 6381 string for H.264 High at the lowest level that fits `w×h` at 30 fps,
@@ -481,15 +750,20 @@ async fn playlist_stats(dir: &Path) -> Result<(u64, u64, u64)> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("#EXTINF:") {
             pending = rest.split(',').next().and_then(|d| d.parse().ok());
-        } else if !line.starts_with('#') && !line.trim().is_empty()
-            && let Some(d) = pending.take() {
-                let size = tokio::fs::metadata(dir.join(line.trim())).await.map(|m| m.len()).unwrap_or(0);
-                total_s += d;
-                total_bytes += size;
-                if d > 0.5 {
-                    peak = peak.max((size as f64 * 8.0 / d) as u64);
-                }
+        } else if !line.starts_with('#')
+            && !line.trim().is_empty()
+            && let Some(d) = pending.take()
+        {
+            let size = tokio::fs::metadata(dir.join(line.trim()))
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            total_s += d;
+            total_bytes += size;
+            if d > 0.5 {
+                peak = peak.max((size as f64 * 8.0 / d) as u64);
             }
+        }
     }
     if total_s <= 0.0 {
         bail!("пустой плейлист");
@@ -523,8 +797,67 @@ async fn write_master(out: &Path, variants: &[(Rendition, u64)]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A stand-in for ffmpeg: a shell script that ignores its arguments.
+    #[cfg(unix)]
+    fn fake_ffmpeg(name: &str, script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("schoollive-{name}-{}", std::process::id()));
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hung_ffmpeg_is_stopped() {
+        let hung = fake_ffmpeg("hung", "sleep 30");
+        let started = std::time::Instant::now();
+        let err = run_ffmpeg(&hung, &[], Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("завис"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stopped after {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_file(hung);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_ffmpeg_with_progress_is_not_stopped() {
+        let busy = fake_ffmpeg(
+            "busy",
+            "for i in 1 2 3 4 5 6; do echo progress=continue; sleep 0.25; done",
+        );
+        run_ffmpeg(&busy, &[], Duration::from_millis(800))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(busy);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ffmpeg_errors_are_reported() {
+        let failing = fake_ffmpeg("failing", "echo 'Invalid data found' >&2; exit 1");
+        let err = run_ffmpeg(&failing, &[], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid data found"), "{err}");
+        let _ = std::fs::remove_file(failing);
+    }
+
     fn part(width: u32, height: u32, first_ms: u64, last_ms: u64) -> PartMeta {
-        PartMeta { file: "part-001.mkv".into(), codec: "vp8".into(), codec_string: None, width, height, first_ms, last_ms }
+        PartMeta {
+            file: "part-001.mkv".into(),
+            codec: "vp8".into(),
+            codec_string: None,
+            width,
+            height,
+            first_ms,
+            last_ms,
+        }
     }
 
     fn sizes(w: u32, h: u32) -> Vec<(u32, u32)> {
@@ -559,12 +892,30 @@ mod tests {
         assert_eq!(canvas_size(&[part(1920, 1080, 0, 60_000)]), (1920, 1080));
         assert_eq!(canvas_size(&[part(640, 480, 0, 60_000)]), (960, 720));
         // Phone rotated: the longer part decides, the other is fitted into it.
-        assert_eq!(canvas_size(&[part(1280, 720, 0, 5_000), part(720, 1280, 5_000, 600_000)]), (720, 1280));
-        assert_eq!(canvas_size(&[part(1280, 720, 0, 600_000), part(720, 1280, 600_000, 605_000)]), (1280, 720));
+        assert_eq!(
+            canvas_size(&[part(1280, 720, 0, 5_000), part(720, 1280, 5_000, 600_000)]),
+            (720, 1280)
+        );
+        assert_eq!(
+            canvas_size(&[
+                part(1280, 720, 0, 600_000),
+                part(720, 1280, 600_000, 605_000)
+            ]),
+            (1280, 720)
+        );
         // A Full HD part lifts the whole recording to a 1080 short side.
-        assert_eq!(canvas_size(&[part(720, 1280, 0, 600_000), part(1920, 1080, 600_000, 605_000)]), (1080, 1920));
+        assert_eq!(
+            canvas_size(&[
+                part(720, 1280, 0, 600_000),
+                part(1920, 1080, 600_000, 605_000)
+            ]),
+            (1080, 1920)
+        );
         // Durations unknown (parts rebuilt from files): the largest part decides.
-        assert_eq!(canvas_size(&[part(640, 360, 0, 0), part(720, 1280, 0, 0)]), (720, 1280));
+        assert_eq!(
+            canvas_size(&[part(640, 360, 0, 0), part(720, 1280, 0, 0)]),
+            (720, 1280)
+        );
         // Nothing known: 16:9 at 720.
         assert_eq!(canvas_size(&[part(0, 0, 0, 0)]), (1280, 720));
     }
