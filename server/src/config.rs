@@ -19,7 +19,7 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     /// Whether the session cookie gets the `Secure` flag.
     pub cookie_secure: bool,
-    /// Trust `X-Forwarded-For` from the reverse proxy.
+    /// Trust `X-Forwarded-For` from a reverse proxy on the same host (loopback peer only).
     pub trust_proxy: bool,
     pub media: MediaConfig,
 }
@@ -36,7 +36,7 @@ pub struct MediaConfig {
     pub egress_limit_bps: u64,
     /// Seconds a live stream waits for its publisher to come back.
     pub reconnect_grace_secs: u64,
-    /// Maximum concurrent viewer sessions per public client IP; 0 = unlimited.
+    /// Maximum concurrent viewer sessions per public client IP (IPv6: per /64); 0 = unlimited.
     /// Local-network addresses are not limited.
     pub max_viewers_per_ip: usize,
 }

@@ -38,12 +38,13 @@ pub struct Net {
 }
 
 impl Net {
-    pub async fn bind(port: u16, local: SocketAddr) -> io::Result<Self> {
+    /// `max_viewers_per_ip` is `MediaConfig::max_viewers_per_ip`; it sets the ICE-TCP per-address cap.
+    pub async fn bind(port: u16, local: SocketAddr, max_viewers_per_ip: usize) -> io::Result<Self> {
         let bind: SocketAddr = ([0, 0, 0, 0], port).into();
         let udp = UdpSocket::bind(bind).await?;
         let listener = TcpListener::bind(bind).await?;
         let (tx, tcp_rx) = mpsc::channel(4096);
-        let policy = TcpPolicy::from_env();
+        let policy = TcpPolicy::new(max_viewers_per_ip);
         tracing::debug!(?policy, "ice-tcp limits");
         tokio::spawn(accept_loop(listener, tx, policy));
         Ok(Net { udp, tcp_rx, tcp_out: HashMap::new(), local, send_errors: 0 })
@@ -85,7 +86,7 @@ impl Net {
 /// public: two), so even 100 viewers joining at once (~200) fit, while the process
 /// keeps most of a 1024 descriptor limit for HTTP, SQLite and ffmpeg.
 const MAX_TCP_CONNS: usize = 256;
-/// Per remote address, unless `MAX_VIEWERS_PER_IP` asks for more (see [`TcpPolicy::from_env`]).
+/// Per remote address, unless `MAX_VIEWERS_PER_IP` asks for more (see [`TcpPolicy::new`]).
 const MAX_TCP_CONNS_PER_IP: usize = 16;
 /// We are ICE-lite and passive, so the browser speaks first: its STUN binding request
 /// comes right after the TCP handshake.
@@ -112,13 +113,8 @@ impl TcpPolicy {
     /// The per-address cap must never be tighter than the per-address viewer limit:
     /// on a VPS every viewer from the school shares the school's public IP and the
     /// admin sets `MAX_VIEWERS_PER_IP=0`, and ICE-TCP is exactly what those viewers
-    /// fall back to when the school blocks UDP. The variable is already validated by
-    /// `Config::from_env` before the media server starts.
-    fn from_env() -> Self {
-        let max_viewers_per_ip = std::env::var("MAX_VIEWERS_PER_IP")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(20);
+    /// fall back to when the school blocks UDP.
+    fn new(max_viewers_per_ip: usize) -> Self {
         TcpPolicy {
             max_total: MAX_TCP_CONNS,
             max_per_ip: per_ip_cap(max_viewers_per_ip),

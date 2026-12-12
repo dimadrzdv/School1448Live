@@ -45,9 +45,36 @@ pub fn is_local_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Key for per-client limits. An IPv6 client usually controls a whole /64,
+/// so IPv6 addresses are grouped by their /64 prefix; IPv4 stays as is.
+pub fn ip_bucket(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ip_buckets() {
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        assert_eq!(ip_bucket(v4), v4);
+        let a: IpAddr = "2a00:1450:4010:c05::66".parse().unwrap();
+        let b: IpAddr = "2a00:1450:4010:c05:ffff:1:2:3".parse().unwrap();
+        assert_eq!(ip_bucket(a), ip_bucket(b));
+        assert_eq!(ip_bucket(a), "2a00:1450:4010:c05::".parse::<IpAddr>().unwrap());
+        assert_ne!(ip_bucket(a), ip_bucket("2a00:1450:4010:c06::66".parse().unwrap()));
+        assert_eq!(ip_bucket("::ffff:198.51.100.2".parse().unwrap()), "198.51.100.2".parse::<IpAddr>().unwrap());
+    }
 
     #[test]
     fn short_ids_use_alphabet() {

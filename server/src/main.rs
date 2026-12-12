@@ -44,6 +44,13 @@ async fn main() -> Result<()> {
     str0m::crypto::from_feature_flags().install_process_default();
 
     let config = Arc::new(Config::from_env()?);
+    if config.trust_proxy && !config.http_addr.ip().is_loopback() {
+        tracing::warn!(
+            addr = %config.http_addr,
+            "TRUST_PROXY включён, но HTTP слушает не только 127.0.0.1: X-Forwarded-For принимается \
+             только от прокси на этом же сервере"
+        );
+    }
     for dir in [config.data_dir.clone(), config.raw_dir(), config.public_dir()] {
         std::fs::create_dir_all(&dir).with_context(|| format!("создание {}", dir.display()))?;
     }

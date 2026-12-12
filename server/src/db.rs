@@ -369,6 +369,16 @@ pub async fn delete_recording(db: &Db, id: &str) -> Result<bool> {
     Ok(r.rows_affected() > 0)
 }
 
+/// Whether a recording can be watched publicly (exists, ready, not hidden).
+pub async fn recording_visible(db: &Db, id: &str) -> Result<bool> {
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM recordings WHERE id = ? AND status = 'ready' AND hidden = 0")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.is_some())
+}
+
 pub async fn add_view(db: &Db, id: &str) -> Result<()> {
     sqlx::query("UPDATE recordings SET views = views + 1 WHERE id = ?")
         .bind(id)

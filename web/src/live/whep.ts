@@ -103,6 +103,11 @@ export class WhepViewer {
 
     const pc = new RTCPeerConnection({ bundlePolicy: 'max-bundle' })
     this.pc = pc
+    // Stats counters restart with every peer connection.
+    this.lastFrames = 0
+    this.lastBytes = 0
+    this.lastStatsAt = 0
+    this.frozenFor = 0
     pc.addTransceiver('video', { direction: 'recvonly' })
     pc.addTransceiver('audio', { direction: 'recvonly' })
 
@@ -115,7 +120,7 @@ export class WhepViewer {
         video.play().catch(() => {
           /* autoplay with sound blocked: the UI starts muted */
         })
-        this.watchFirstFrame(video)
+        this.watchFirstFrame(video, pc)
       }
     }
     pc.onconnectionstatechange = () => {
@@ -167,16 +172,20 @@ export class WhepViewer {
     }
   }
 
-  /** Exact time of the first painted frame (stats polling only has 1 s resolution). */
-  private watchFirstFrame(video: HTMLVideoElement) {
+  /**
+   * Shows the picture as soon as a session paints its first frame (stats polling only
+   * has 1 s resolution). The timing metric is recorded for the very first session only.
+   */
+  private watchFirstFrame(video: HTMLVideoElement, pc: RTCPeerConnection) {
     const mark = () => {
+      if (pc !== this.pc || this.stopped) return
       if (this.firstFrameMs === null) {
         this.firstFrameMs = Math.round(performance.now() - this.startedAt)
         this.firstFramePageMs = Math.round(performance.now())
         console.info(`[whep] первый кадр через ${this.firstFrameMs} мс`)
-        this.attempt = 0
-        this.setState('playing')
       }
+      this.attempt = 0
+      this.setState('playing')
     }
     const v = video as HTMLVideoElement & { requestVideoFrameCallback?: (cb: () => void) => number }
     if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(mark)
@@ -208,6 +217,8 @@ export class WhepViewer {
     } catch {
       return
     }
+    // A reconnect replaced the connection while stats were being read.
+    if (pc !== this.pc) return
     let video: any = null
     let rtt: number | null = null
     report.forEach((s: any) => {

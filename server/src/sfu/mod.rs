@@ -40,6 +40,9 @@ pub enum SfuError {
     Busy,
     #[error("Слишком много подключений с одного адреса")]
     TooManyViewers,
+    /// Too many sessions still connecting (offer flood); the player retries shortly.
+    #[error("Медиасервер перегружен, повторите попытку")]
+    Overloaded,
     #[error("Некорректное SDP-предложение: {0}")]
     BadOffer(String),
     #[error("Медиасервер недоступен")]

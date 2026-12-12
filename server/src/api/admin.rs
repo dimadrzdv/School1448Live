@@ -42,21 +42,21 @@ async fn login(
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
     auth::check_origin(&headers, &s.config.allowed_origins)?;
-    if let Some(wait) = s.limiter.check(ip) {
-        return Err(ApiError::TooManyAttempts(wait));
-    }
+    let attempt = s.limiter.begin(ip).map_err(ApiError::TooManyAttempts)?;
     let code = body.code.trim().to_string();
     let hash = s.config.admin_code_hash.clone();
-    // Argon2 is deliberately slow: keep it off the async workers.
-    let ok = tokio::task::spawn_blocking(move || auth::verify_code(&hash, &code))
-        .await
-        .map_err(|e| ApiError::Internal(e.into()))?;
+    // Argon2 is deliberately slow: keep it off the async workers, a few at a time.
+    let ok = {
+        let _slot = s.limiter.verify_slot().await;
+        tokio::task::spawn_blocking(move || auth::verify_code(&hash, &code))
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?
+    };
     if !ok {
-        s.limiter.fail(ip);
         tracing::warn!(%ip, "неверный код администрации");
         return Err(ApiError::Forbidden("Неверный код"));
     }
-    s.limiter.success(ip);
+    s.limiter.success(ip, attempt);
     let _ = db::purge_sessions(&s.db).await;
     let cookie = auth::create_session(&s.db, s.config.cookie_secure).await?;
     tracing::info!(%ip, "вход администрации");

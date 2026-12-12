@@ -70,23 +70,45 @@ impl FromRequestParts<AppState> for ClientIp {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        if state.config.trust_proxy {
-            let forwarded = parts
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(',').next())
-                .and_then(|v| v.trim().parse().ok());
-            if let Some(ip) = forwarded {
-                return Ok(ClientIp(ip));
-            }
-        }
         let peer = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip())
             .unwrap_or(IpAddr::from([127, 0, 0, 1]));
-        Ok(ClientIp(peer))
+        let forwarded = parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+        Ok(ClientIp(client_ip(peer, forwarded, state.config.trust_proxy)))
+    }
+}
+
+/// The proxy (Caddy on the same host) connects over loopback; a header from anyone
+/// else is ignored. The last entry is the one the proxy itself added, earlier ones
+/// may come from the client.
+fn client_ip(peer: IpAddr, forwarded: Option<&str>, trust_proxy: bool) -> IpAddr {
+    if !trust_proxy || !peer.is_loopback() {
+        return peer;
+    }
+    forwarded
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(peer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarded_for_only_from_local_proxy() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let outsider: IpAddr = "203.0.113.7".parse().unwrap();
+        let real: IpAddr = "198.51.100.2".parse().unwrap();
+        assert_eq!(client_ip(proxy, Some("198.51.100.2"), true), real);
+        // Spoofed entries before the proxy's own one are ignored.
+        assert_eq!(client_ip(proxy, Some("10.0.0.1, 198.51.100.2"), true), real);
+        assert_eq!(client_ip(outsider, Some("10.0.0.1"), true), outsider);
+        assert_eq!(client_ip(proxy, Some("198.51.100.2"), false), proxy);
+        assert_eq!(client_ip(proxy, Some("garbage"), true), proxy);
+        assert_eq!(client_ip(proxy, None, true), proxy);
     }
 }
 
@@ -129,7 +151,7 @@ impl IntoResponse for ApiError {
             ApiError::Sfu(SfuError::Busy) => StatusCode::CONFLICT,
             ApiError::Sfu(SfuError::TooManyViewers) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::Sfu(SfuError::BadOffer(_)) => StatusCode::BAD_REQUEST,
-            ApiError::Sfu(SfuError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Sfu(SfuError::Unavailable | SfuError::Overloaded) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 StatusCode::INTERNAL_SERVER_ERROR

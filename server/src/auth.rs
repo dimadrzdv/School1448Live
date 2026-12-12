@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{ApiError, AppState};
 use crate::db;
-use crate::util::{now_ms, secret_token};
+use crate::util::{ip_bucket, is_local_ip, now_ms, secret_token};
 
 pub const COOKIE_NAME: &str = "sl_admin";
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -25,6 +25,10 @@ pub const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_PER_IP: usize = 5;
 const MAX_GLOBAL: usize = 50;
+/// Addresses with a recent successful login skip the global limit.
+const TRUSTED_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Argon2 needs ~19 MiB per check; this bounds memory and the guessing rate.
+const MAX_PARALLEL_VERIFY: usize = 2;
 
 pub fn hash_code(code: &str) -> Result<String> {
     Argon2::default()
@@ -48,21 +52,40 @@ pub fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-/// Failed login attempts per IP and in total, in a sliding window.
-#[derive(Default)]
+/// Login attempts per client (IPv6: per /64) and in total, in a sliding window.
+///
+/// An attempt is reserved before the code is checked, so parallel requests cannot
+/// slip past the limit while Argon2 runs. The global limit (against distributed
+/// guessing) does not apply to the local network or to addresses that logged in
+/// successfully recently, so outsiders cannot lock the administration out.
 pub struct LoginLimiter {
     inner: Mutex<LimiterState>,
+    verify: tokio::sync::Semaphore,
+}
+
+impl Default for LoginLimiter {
+    fn default() -> Self {
+        LoginLimiter { inner: Mutex::default(), verify: tokio::sync::Semaphore::new(MAX_PARALLEL_VERIFY) }
+    }
 }
 
 #[derive(Default)]
 struct LimiterState {
     per_ip: HashMap<IpAddr, Vec<Instant>>,
     global: Vec<Instant>,
+    trusted: HashMap<IpAddr, Instant>,
+}
+
+/// A reserved attempt; pass it back to [`LoginLimiter::success`] if the code was right.
+pub struct Attempt {
+    at: Instant,
+    global: bool,
 }
 
 impl LoginLimiter {
-    /// Returns seconds to wait if the client is currently blocked.
-    pub fn check(&self, ip: IpAddr) -> Option<u64> {
+    /// Reserves an attempt, or returns seconds to wait if the client is blocked.
+    pub fn begin(&self, ip: IpAddr) -> Result<Attempt, u64> {
+        let key = ip_bucket(ip);
         let mut s = self.inner.lock().unwrap();
         let now = Instant::now();
         s.global.retain(|t| now.duration_since(*t) < WINDOW);
@@ -70,26 +93,41 @@ impl LoginLimiter {
             v.retain(|t| now.duration_since(*t) < WINDOW);
             !v.is_empty()
         });
-        let ip_list = s.per_ip.get(&ip).map(Vec::as_slice).unwrap_or(&[]);
-        let blocked_by = if ip_list.len() >= MAX_PER_IP {
-            ip_list.first().copied()
-        } else if s.global.len() >= MAX_GLOBAL {
-            s.global.first().copied()
-        } else {
-            None
-        };
-        blocked_by.map(|first| (WINDOW.saturating_sub(now.duration_since(first))).as_secs().max(1))
+        s.trusted.retain(|_, t| now.duration_since(*t) < TRUSTED_FOR);
+
+        let wait = |first: Instant| WINDOW.saturating_sub(now.duration_since(first)).as_secs().max(1);
+        if let Some(list) = s.per_ip.get(&key)
+            && list.len() >= MAX_PER_IP
+        {
+            return Err(wait(list[0]));
+        }
+        let global = !is_local_ip(ip) && !s.trusted.contains_key(&key);
+        if global && s.global.len() >= MAX_GLOBAL {
+            return Err(wait(s.global[0]));
+        }
+        s.per_ip.entry(key).or_default().push(now);
+        if global {
+            s.global.push(now);
+        }
+        Ok(Attempt { at: now, global })
     }
 
-    pub fn fail(&self, ip: IpAddr) {
+    /// The code was right: the attempt is not counted and the address is trusted.
+    pub fn success(&self, ip: IpAddr, attempt: Attempt) {
+        let key = ip_bucket(ip);
         let mut s = self.inner.lock().unwrap();
-        let now = Instant::now();
-        s.per_ip.entry(ip).or_default().push(now);
-        s.global.push(now);
+        s.per_ip.remove(&key);
+        if attempt.global
+            && let Some(i) = s.global.iter().position(|t| *t == attempt.at)
+        {
+            s.global.remove(i);
+        }
+        s.trusted.insert(key, Instant::now());
     }
 
-    pub fn success(&self, ip: IpAddr) {
-        self.inner.lock().unwrap().per_ip.remove(&ip);
+    /// Waits for a free Argon2 slot.
+    pub async fn verify_slot(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.verify.acquire().await.expect("semaphore is never closed")
     }
 }
 
@@ -167,16 +205,50 @@ mod tests {
     }
 
     #[test]
-    fn limiter_blocks_after_five_failures() {
+    fn limiter_blocks_after_five_attempts() {
         let l = LoginLimiter::default();
-        let ip: IpAddr = "10.0.0.7".parse().unwrap();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        // Reserved up front: attempts still being checked count too.
         for _ in 0..MAX_PER_IP {
-            assert!(l.check(ip).is_none());
-            l.fail(ip);
+            assert!(l.begin(ip).is_ok());
         }
-        assert!(l.check(ip).is_some());
-        let other: IpAddr = "10.0.0.8".parse().unwrap();
-        assert!(l.check(other).is_none());
+        assert!(l.begin(ip).is_err());
+        assert!(l.begin("203.0.113.8".parse().unwrap()).is_ok());
+        // The same IPv6 /64 is one client.
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        for i in 0..MAX_PER_IP {
+            assert!(l.begin(format!("2001:db8:1:2::{}", i + 10).parse().unwrap()).is_ok());
+        }
+        assert!(l.begin(a).is_err());
+    }
+
+    #[test]
+    fn success_is_not_counted() {
+        let l = LoginLimiter::default();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        for _ in 0..3 {
+            let a = l.begin(ip).unwrap();
+            l.success(ip, a);
+        }
+        assert!(l.inner.lock().unwrap().global.is_empty());
+        for _ in 0..MAX_PER_IP {
+            assert!(l.begin(ip).is_ok());
+        }
+    }
+
+    #[test]
+    fn global_limit_does_not_lock_out_local_or_trusted() {
+        let l = LoginLimiter::default();
+        let admin: IpAddr = "198.51.100.1".parse().unwrap();
+        let a = l.begin(admin).unwrap();
+        l.success(admin, a);
+        for i in 0..MAX_GLOBAL {
+            let ip: IpAddr = format!("203.0.{}.{}", i / 200, i % 200 + 1).parse().unwrap();
+            assert!(l.begin(ip).is_ok());
+        }
+        assert!(l.begin("192.0.2.99".parse().unwrap()).is_err(), "unknown address is blocked");
+        assert!(l.begin("192.168.1.20".parse().unwrap()).is_ok(), "school network still works");
+        assert!(l.begin(admin).is_ok(), "address with a recent login still works");
     }
 
     #[test]

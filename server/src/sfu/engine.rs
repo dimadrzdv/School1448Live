@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
+use str0m::config::DtlsCert;
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
 use str0m::media::{KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid, Rid};
@@ -18,7 +19,7 @@ use super::{Answer, Command, LayerInfo, RecordingTarget, RoomStats, SfuError, Sf
 use crate::config::MediaConfig;
 use crate::media::mkv::VideoCodec;
 use crate::media::recorder::{RecMsg, RecorderHandle};
-use crate::util::{is_local_ip, secret_token};
+use crate::util::{ip_bucket, is_local_ip, secret_token};
 
 type PeerId = u64;
 
@@ -33,6 +34,10 @@ const RECORDER_SETTLE: Duration = Duration::from_millis(1500);
 /// The recorded layer gets a keyframe at least this often (HLS segments, seeking).
 const RECORD_GOP: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Viewer sessions still setting up (offer answered, ICE/DTLS not done yet).
+/// Real viewers finish in about a second, so this only stops floods of offers
+/// that never connect; connected viewers are not limited by it.
+const MAX_PENDING_VIEWERS: usize = 300;
 const COUNTS_EVERY: Duration = Duration::from_secs(2);
 const FAR: Duration = Duration::from_secs(3600);
 
@@ -116,6 +121,9 @@ pub struct Engine {
     routes: HashMap<(Protocol, SocketAddr), PeerId>,
     rooms: HashMap<String, Room>,
     candidates: Vec<Candidate>,
+    /// One certificate for every session: generating a key per offer is slow
+    /// and runs on this single thread.
+    dtls_cert: DtlsCert,
     next_id: PeerId,
     earliest: Instant,
     last_tick: Instant,
@@ -130,7 +138,7 @@ impl Engine {
         events: UnboundedSender<SfuEvent>,
     ) -> anyhow::Result<Self> {
         let local = SocketAddr::new(cfg.lan_ip, cfg.port);
-        let net = Net::bind(cfg.port, local).await?;
+        let net = Net::bind(cfg.port, local, cfg.max_viewers_per_ip).await?;
 
         let mut candidates = vec![
             Candidate::host(local, "udp")?,
@@ -154,6 +162,10 @@ impl Engine {
             max_viewers_per_ip = cfg.max_viewers_per_ip,
             "медиасервер запущен"
         );
+        let dtls_cert = str0m::crypto::from_feature_flags()
+            .dtls_provider
+            .generate_certificate()
+            .ok_or_else(|| anyhow::anyhow!("не удалось создать DTLS-сертификат"))?;
         let now = Instant::now();
         Ok(Engine {
             cfg,
@@ -165,6 +177,7 @@ impl Engine {
             routes: HashMap::new(),
             rooms: HashMap::new(),
             candidates,
+            dtls_cert,
             next_id: 1,
             earliest: now + FAR,
             last_tick: now,
@@ -279,6 +292,7 @@ impl Engine {
             .enable_h264(true)
             .enable_vp8(true)
             .set_extension_map(exts)
+            .set_dtls_cert(self.dtls_cert.clone())
             .set_stats_interval(Some(Duration::from_secs(2)));
         if bwe.is_some() {
             builder = builder.enable_bwe(bwe);
@@ -396,11 +410,16 @@ impl Engine {
         if !self.rooms.contains_key(&stream_id) {
             return Err(SfuError::NotLive);
         }
-        let same_ip = self
-            .peers
-            .values()
-            .filter(|p| matches!(p.role, Role::Viewer(_)) && p.client_ip == client_ip)
-            .count();
+        let bucket = ip_bucket(client_ip);
+        let (mut same_ip, mut pending) = (0, 0);
+        for p in self.peers.values().filter(|p| matches!(p.role, Role::Viewer(_))) {
+            same_ip += usize::from(ip_bucket(p.client_ip) == bucket);
+            pending += usize::from(!p.connected);
+        }
+        if pending >= MAX_PENDING_VIEWERS {
+            tracing::warn!(ip = %client_ip, pending, "зритель не подключён: слишком много незавершённых подключений");
+            return Err(SfuError::Overloaded);
+        }
         if over_ip_limit(client_ip, same_ip, self.cfg.max_viewers_per_ip) {
             tracing::warn!(
                 ip = %client_ip,

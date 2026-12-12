@@ -102,22 +102,45 @@ async fn get_recording(State(s): State<AppState>, Path(id): Path<String>) -> Api
     Ok(Json(rec.into()))
 }
 
+/// Upper bound for the in-memory "already counted today" set (~15 MB).
+const MAX_SEEN_VIEWS: usize = 200_000;
+
 /// Counts a view once per client and recording per day (in memory).
+/// Only real, public recordings are remembered, and the set is bounded, so
+/// requests with made-up ids or rotating addresses cannot grow memory.
 async fn add_view(State(s): State<AppState>, Path(id): Path<String>, ClientIp(ip): ClientIp) -> ApiResult<StatusCode> {
     type Seen = (i64, HashSet<(String, std::net::IpAddr)>);
     static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(|| Mutex::new((0, HashSet::new())));
+    if id.len() > 64 || !db::recording_visible(&s.db, &id).await? {
+        return Err(ApiError::NotFound);
+    }
     let day = crate::util::now_ms() / 86_400_000;
     let first = {
         let mut seen = SEEN.lock().unwrap();
         if seen.0 != day {
             *seen = (day, HashSet::new());
         }
-        seen.1.insert((id.clone(), ip))
+        remember_view(&mut seen.1, id.clone(), crate::util::ip_bucket(ip), MAX_SEEN_VIEWS)
     };
     if first {
         db::add_view(&s.db, &id).await?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Records a (recording, client) pair; `true` if it is new and should be counted.
+/// When the set is full nothing more is counted until the next day.
+fn remember_view(
+    seen: &mut HashSet<(String, std::net::IpAddr)>,
+    id: String,
+    ip: std::net::IpAddr,
+    max: usize,
+) -> bool {
+    let key = (id, ip);
+    if seen.len() >= max || seen.contains(&key) {
+        return false;
+    }
+    seen.insert(key)
 }
 
 async fn events(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -148,4 +171,20 @@ pub(super) fn sdp_created(sdp: String, location: String) -> Response {
         sdp,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_set_is_bounded() {
+        let mut seen = HashSet::new();
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        assert!(remember_view(&mut seen, "a".into(), ip, 2));
+        assert!(!remember_view(&mut seen, "a".into(), ip, 2), "same client counted twice");
+        assert!(remember_view(&mut seen, "b".into(), ip, 2));
+        assert!(!remember_view(&mut seen, "c".into(), ip, 2), "full set must not grow");
+        assert_eq!(seen.len(), 2);
+    }
 }
