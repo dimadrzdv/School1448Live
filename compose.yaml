@@ -35,6 +35,9 @@ services:
       context: .
       dockerfile: deploy/Dockerfile
       target: web
+      args:
+        # Secret admin page path; changing it needs `docker compose up -d --build`.
+        ADMIN_PATH: ${ADMIN_PATH:-admin}
     image: schoollive-web
     network_mode: host
     restart: unless-stopped

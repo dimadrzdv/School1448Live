@@ -63,8 +63,14 @@ pub enum SfuEvent {
 pub struct RoomStats {
     pub stream_id: String,
     pub publisher_connected: bool,
+    /// The phone sends over ICE-TCP (its network blocks UDP to the media port).
+    pub publisher_tcp: bool,
     pub viewers: u32,
     pub lan_viewers: u32,
+    /// Viewers receiving over ICE-TCP.
+    pub tcp_viewers: u32,
+    /// Viewers behind the same public address as the phone (on a VPS: watching from school).
+    pub phone_network_viewers: u32,
     pub egress_bps: u64,
     pub layers: Vec<LayerInfo>,
     pub video_codec: Option<String>,
@@ -85,6 +91,7 @@ pub(crate) enum Command {
         recording: Option<RecordingTarget>,
         reclaim: Option<String>,
         takeover: bool,
+        client_ip: IpAddr,
         reply: oneshot::Sender<Result<Answer, SfuError>>,
     },
     View {
@@ -137,9 +144,10 @@ impl SfuHandle {
         recording: Option<RecordingTarget>,
         reclaim: Option<String>,
         takeover: bool,
+        client_ip: IpAddr,
     ) -> Result<Answer, SfuError> {
         let (reply, rx) = oneshot::channel();
-        self.send(Command::Publish { stream_id, offer, recording, reclaim, takeover, reply })?;
+        self.send(Command::Publish { stream_id, offer, recording, reclaim, takeover, client_ip, reply })?;
         rx.await.map_err(|_| SfuError::Unavailable)?
     }
 

@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
         let mut code = String::new();
         std::io::stdin().read_to_string(&mut code)?;
         let code = code.trim();
-        anyhow::ensure!(code.chars().count() >= 6, "код должен быть не короче 6 символов");
+        anyhow::ensure!(code.chars().count() >= 12, "код должен быть не короче 12 символов");
         eprintln!("Добавьте эту строку в .env:");
         println!("ADMIN_CODE_HASH='{}'", auth::hash_code(code)?);
         return Ok(());

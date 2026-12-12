@@ -14,10 +14,16 @@ export function Admin() {
 
   useEffect(() => {
     document.title = 'Администрация · Школа 1448'
+    // The address is secret: keep it out of search engines.
+    const robots = document.createElement('meta')
+    robots.name = 'robots'
+    robots.content = 'noindex, nofollow'
+    document.head.appendChild(robots)
     api.admin
       .me()
       .then(() => setAuth('in'))
       .catch(() => setAuth('out'))
+    return () => robots.remove()
   }, [])
 
   if (auth === 'unknown') return <div className="container section" />
@@ -299,8 +305,17 @@ function StreamsTab() {
                 <div className="meta">
                   <span>
                     <Icon name="eye" />
-                    {viewersLabel(r.viewers)} (в школьной сети: {r.lanViewers})
+                    {viewersLabel(r.viewers)}
+                    {r.viewers > 0 &&
+                      ` (из сети телефона: ${r.phoneNetworkViewers}, по TCP: ${r.tcpViewers}` +
+                        (r.lanViewers > 0 ? `, в локальной сети: ${r.lanViewers}` : '') +
+                        ')'}
                   </span>
+                  {r.publisherConnected && (
+                    <span title="Как телефон передаёт видео на сервер">
+                      Телефон: {r.publisherTcp ? 'TCP (UDP закрыт, возможна задержка)' : 'UDP'}
+                    </span>
+                  )}
                   {r.videoCodec && <span>Кодек: {r.videoCodec}</span>}
                   {r.layers.map((l) => (
                     <span key={l.layer}>
@@ -308,7 +323,7 @@ function StreamsTab() {
                     </span>
                   ))}
                 </div>
-                <div className="meter" title="Загрузка интернет-канала школы">
+                <div className="meter" title="Сколько видео уходит зрителям, от лимита канала">
                   <span style={{ width: `${share * 100}%` }} data-level={share > 0.85 ? 'high' : share > 0.6 ? 'mid' : 'low'} />
                 </div>
                 <small className="muted">

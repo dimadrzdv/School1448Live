@@ -8,6 +8,8 @@ WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY web/ ./
+# Secret path of the admin page, from ADMIN_PATH in .env (see compose.yaml).
+ARG ADMIN_PATH=admin
 RUN npm run build
 
 FROM rust:1-slim-trixie AS server-build

@@ -1,7 +1,7 @@
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -42,7 +42,10 @@ async fn login(
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
     auth::check_origin(&headers, &s.config.allowed_origins)?;
-    let attempt = s.limiter.begin(ip).map_err(ApiError::TooManyAttempts)?;
+    // A browser that logged in before has its own attempt budget (see LoginLimiter).
+    let device = auth::trusted_device(&s.db, &headers).await?;
+    let device_hash = device.as_deref().map(auth::token_hash);
+    let attempt = s.limiter.begin(ip, device_hash.as_deref()).map_err(ApiError::TooManyAttempts)?;
     let code = body.code.trim().to_string();
     let hash = s.config.admin_code_hash.clone();
     // Argon2 is deliberately slow: keep it off the async workers, a few at a time.
@@ -56,11 +59,16 @@ async fn login(
         tracing::warn!(%ip, "неверный код администрации");
         return Err(ApiError::Forbidden("Неверный код"));
     }
-    s.limiter.success(ip, attempt);
+    s.limiter.success(attempt);
     let _ = db::purge_sessions(&s.db).await;
-    let cookie = auth::create_session(&s.db, s.config.cookie_secure).await?;
-    tracing::info!(%ip, "вход администрации");
-    Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response())
+    let session = auth::create_session(&s.db, s.config.cookie_secure).await?;
+    let remembered = auth::remember_device(&s.db, device.as_deref(), s.config.cookie_secure).await?;
+    tracing::info!(%ip, known_device = device.is_some(), "вход администрации");
+    Ok((
+        AppendHeaders([(header::SET_COOKIE, session), (header::SET_COOKIE, remembered)]),
+        Json(json!({ "ok": true })),
+    )
+        .into_response())
 }
 
 async fn logout(State(s): State<AppState>, admin: Admin) -> ApiResult<Response> {
@@ -154,6 +162,7 @@ async fn whip(
     _admin: Admin,
     Path(id): Path<String>,
     Query(q): Query<WhipQuery>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     body: String,
 ) -> ApiResult<Response> {
@@ -164,7 +173,7 @@ async fn whip(
     }
     let new_rec = short_id(12);
     let target = RecordingTarget { recording_id: new_rec.clone(), dir: s.config.raw_dir().join(&new_rec) };
-    let answer = s.sfu.publish(id.clone(), body, Some(target), q.reclaim, q.takeover).await?;
+    let answer = s.sfu.publish(id.clone(), body, Some(target), q.reclaim, q.takeover, ip).await?;
     let rec_id = db::start_stream(&s.db, &stream, &new_rec).await?;
     if rec_id != new_rec {
         tracing::debug!(recording = %rec_id, "продолжение существующей записи");

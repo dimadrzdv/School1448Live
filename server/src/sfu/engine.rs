@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
@@ -49,7 +49,10 @@ struct Peer {
     next_timeout: Instant,
     connected: bool,
     created: Instant,
+    /// Address the HTTP request came from (for the phone: the address of its network).
     client_ip: IpAddr,
+    /// Media goes over ICE-TCP: the client's network blocks UDP to the media port.
+    tcp: bool,
 }
 
 enum Role {
@@ -233,8 +236,8 @@ impl Engine {
 
     fn on_command(&mut self, cmd: Command) {
         match cmd {
-            Command::Publish { stream_id, offer, recording, reclaim, takeover, reply } => {
-                let _ = reply.send(self.publish(stream_id, &offer, recording, reclaim, takeover));
+            Command::Publish { stream_id, offer, recording, reclaim, takeover, client_ip, reply } => {
+                let _ = reply.send(self.publish(stream_id, &offer, recording, reclaim, takeover, client_ip));
             }
             Command::View { stream_id, offer, client_ip, reply } => {
                 let _ = reply.send(self.view(stream_id, &offer, client_ip));
@@ -320,6 +323,7 @@ impl Engine {
                 connected: false,
                 created: now,
                 client_ip,
+                tcp: false,
             },
         );
         self.sessions.insert(session.clone(), id);
@@ -333,6 +337,7 @@ impl Engine {
         recording: Option<RecordingTarget>,
         reclaim: Option<String>,
         takeover: bool,
+        client_ip: IpAddr,
     ) -> Result<Answer, SfuError> {
         if let Some(pid) = self.rooms.get(&stream_id).and_then(|r| r.publisher) {
             let room = &self.rooms[&stream_id];
@@ -355,12 +360,7 @@ impl Engine {
             self.remove_peer(old);
         }
 
-        let (id, session) = self.add_peer(
-            rtc,
-            &stream_id,
-            Role::Publisher { video_mid: None },
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        );
+        let (id, session) = self.add_peer(rtc, &stream_id, Role::Publisher { video_mid: None }, client_ip);
         let now = Instant::now();
         let room = self.rooms.entry(stream_id.clone()).or_insert_with(|| Room::new(now));
         room.publisher = Some(id);
@@ -575,8 +575,11 @@ impl Engine {
                 }
             }
             Event::PeerStats(stats) => {
-                if let (Role::Viewer(v), Some(pair)) = (&mut peer.role, stats.selected_candidate_pair) {
-                    v.lan = is_local_ip(pair.remote.addr.ip());
+                if let Some(pair) = stats.selected_candidate_pair {
+                    peer.tcp = pair.protocol != Protocol::Udp;
+                    if let Role::Viewer(v) = &mut peer.role {
+                        v.lan = is_local_ip(pair.remote.addr.ip());
+                    }
                 }
             }
             _ => {}
@@ -911,12 +914,21 @@ impl Engine {
             .iter()
             .map(|(id, room)| {
                 let mut per_layer = [0u32; layers::LAYERS];
-                let (mut viewers, mut lan_viewers, mut egress) = (0, 0, 0);
+                let (mut viewers, mut lan_viewers, mut tcp_viewers, mut phone_network_viewers, mut egress) =
+                    (0, 0, 0, 0, 0);
+                let publisher = room.publisher.and_then(|p| self.peers.get(&p));
+                let phone_network = publisher.map(|p| ip_bucket(p.client_ip));
                 for vid in &room.viewers {
-                    if let Some(Peer { role: Role::Viewer(v), connected: true, .. }) = self.peers.get(vid) {
+                    if let Some(peer @ Peer { role: Role::Viewer(v), connected: true, .. }) = self.peers.get(vid) {
                         viewers += 1;
                         if v.lan {
                             lan_viewers += 1;
+                        }
+                        if peer.tcp {
+                            tcp_viewers += 1;
+                        }
+                        if phone_network == Some(ip_bucket(peer.client_ip)) {
+                            phone_network_viewers += 1;
                         }
                         if let Some(l) = v.video.current {
                             per_layer[l] += 1;
@@ -928,12 +940,12 @@ impl Engine {
                 }
                 RoomStats {
                     stream_id: id.clone(),
-                    publisher_connected: room
-                        .publisher
-                        .and_then(|p| self.peers.get(&p))
-                        .is_some_and(|p| p.connected),
+                    publisher_connected: publisher.is_some_and(|p| p.connected),
+                    publisher_tcp: publisher.is_some_and(|p| p.connected && p.tcp),
                     viewers,
                     lan_viewers,
+                    tcp_viewers,
+                    phone_network_viewers,
                     egress_bps: egress,
                     layers: room
                         .layers
