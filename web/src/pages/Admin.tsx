@@ -286,11 +286,12 @@ function StreamsTab() {
         <StreamForm submitLabel="Запланировать" onSubmit={create} onStartNow={startNow} />
       </section>
 
-      {status && status.rooms.length > 0 && (
+      {status && (
         <section className="card admin-card">
           <h2>
             <Icon name="server" /> Сервер
           </h2>
+          <DiskSpace status={status} />
           {status.rooms.map((r) => {
             const share = Math.min(1, r.egressBps / status.egressLimitBps)
             const title = streams?.find((s) => s.id === r.streamId)?.title ?? r.streamId
@@ -430,6 +431,25 @@ function StreamsTab() {
 }
 
 // ---------------------------------------------------------------------------
+
+/** About 2–2.5 GB per hour of 1080p plus ~1 GB for the lower qualities. */
+const BYTES_PER_RECORDED_HOUR = 3.5e9
+
+function DiskSpace({ status }: { status: ServerStatus }) {
+  const free = status.diskFreeBytes
+  if (free == null) return null
+  const gb = (b: number) => `${(b / 1e9).toLocaleString('ru-RU', { maximumFractionDigits: free < 1e10 ? 1 : 0 })} ГБ`
+  const hours = Math.floor(free / BYTES_PER_RECORDED_HOUR)
+  const low = free < status.diskLowBytes
+  return (
+    <p className={low ? 'disk-space disk-space-low' : 'disk-space muted'}>
+      Свободно на диске: {gb(free)}
+      {status.diskTotalBytes ? ` из ${gb(status.diskTotalBytes)}` : ''} · хватит примерно на{' '}
+      {hours < 1 ? 'меньше часа' : `${hours} ч`} записи
+      {low && '. Удалите старые записи или увеличьте диск, иначе запись эфира может оборваться.'}
+    </p>
+  )
+}
 
 const STATUS_LABEL: Record<Recording['status'], string> = {
   recording: 'Идёт запись',

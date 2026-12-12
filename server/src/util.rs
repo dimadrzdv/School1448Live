@@ -20,6 +20,30 @@ pub fn secret_token() -> String {
     hex::encode(bytes)
 }
 
+/// Disk space for recordings: about 2-2.5 GB per hour of 1080p plus ~1 GB for the
+/// quality ladder. Below this the admin page warns and a new broadcast is logged.
+pub const LOW_DISK_BYTES: u64 = 10 * 1_000_000_000;
+
+/// Free (for this user) and total bytes of the filesystem holding `path`.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+pub fn disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs only writes into the zeroed struct we own; the path is NUL-terminated.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let unit = st.f_frsize as u64;
+    Some((st.f_bavail as u64 * unit, st.f_blocks as u64 * unit))
+}
+
+#[cfg(not(unix))]
+pub fn disk_space(_path: &std::path::Path) -> Option<(u64, u64)> {
+    None
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

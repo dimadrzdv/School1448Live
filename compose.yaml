@@ -6,6 +6,13 @@
 # directly on MEDIA_PORT (UDP+TCP), without Docker's NAT in between.
 name: schoollive
 
+# Docker keeps container logs without limit by default; cap them so they cannot fill the disk.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   server:
     build:
@@ -15,6 +22,7 @@ services:
     image: schoollive-server
     network_mode: host
     restart: unless-stopped
+    logging: *logging
     env_file: .env
     environment:
       HTTP_ADDR: 127.0.0.1:8080
@@ -41,6 +49,7 @@ services:
     image: schoollive-web
     network_mode: host
     restart: unless-stopped
+    logging: *logging
     env_file: .env
     # Caddyfile = public domain (Let's Encrypt); Caddyfile.local = HTTPS by IP inside the school network.
     command: ["caddy", "run", "--config", "/etc/caddy/${CADDYFILE:-Caddyfile}", "--adapter", "caddyfile"]

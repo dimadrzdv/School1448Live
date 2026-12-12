@@ -70,6 +70,11 @@ export interface ServerStatus {
   rooms: RoomStats[]
   pendingJobs: number
   egressLimitBps: number
+  /** Free space for recordings; null if the server cannot tell. */
+  diskFreeBytes: number | null
+  diskTotalBytes: number | null
+  /** Below this the page warns (about three hours of recording). */
+  diskLowBytes: number
 }
 
 export type LayerPref = 'auto' | 'low' | 'mid' | 'high'

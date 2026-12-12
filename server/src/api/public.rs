@@ -31,6 +31,7 @@ pub fn routes() -> Router<AppState> {
         .route("/recordings/{id}", get(get_recording))
         .route("/recordings/{id}/view", post(add_view))
         .route("/events", get(events))
+        .route("/media-access", get(media_access))
 }
 
 async fn list_streams(State(s): State<AppState>) -> ApiResult<Json<Vec<StreamDto>>> {
@@ -187,6 +188,17 @@ impl ViewCounter {
         self.seen.insert(key);
         self.per_address.insert(address_key, from_address + 1);
         true
+    }
+}
+
+/// Asked by Caddy (`forward_auth`) before it serves a file under `/media` from disk.
+/// Caddy sets `X-Forwarded-Uri` to the requested path; 2xx lets the file through.
+async fn media_access(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<StatusCode> {
+    let uri = headers.get("x-forwarded-uri").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if super::media_allowed(&s, uri, &headers).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
     }
 }
 

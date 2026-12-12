@@ -39,6 +39,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// that never connect; connected viewers are not limited by it.
 const MAX_PENDING_VIEWERS: usize = 300;
 const COUNTS_EVERY: Duration = Duration::from_secs(2);
+/// ICE-TCP connections one session may use. A browser opens one per TCP candidate of
+/// ours (host, and the public address when it differs): two at most in practice.
+const MAX_TCP_PER_SESSION: usize = 4;
 const FAR: Duration = Duration::from_secs(3600);
 
 struct Peer {
@@ -462,6 +465,7 @@ impl Engine {
 
     fn on_packet(&mut self, proto: Protocol, source: SocketAddr, data: &[u8]) {
         let Ok(contents) = data.try_into() else {
+            self.reject_unrouted_tcp(proto, source);
             return;
         };
         let input = Input::Receive(
@@ -477,8 +481,13 @@ impl Engine {
             Some(id) => id,
             None => {
                 let Some(id) = self.peers.iter().find(|(_, p)| p.rtc.accepts(&input)).map(|(id, _)| *id) else {
+                    self.reject_unrouted_tcp(proto, source);
                     return;
                 };
+                if proto == Protocol::Tcp && self.tcp_routes(id) >= MAX_TCP_PER_SESSION {
+                    self.net.close_tcp(source);
+                    return;
+                }
                 self.routes.insert((proto, source), id);
                 id
             }
@@ -489,6 +498,14 @@ impl Engine {
                 peer.rtc.disconnect();
             }
         self.drive(id);
+    }
+
+    /// An ICE-TCP connection must belong to a session from its first STUN request on;
+    /// one that does not would only hold one of the limited slots until it goes idle.
+    fn reject_unrouted_tcp(&mut self, proto: Protocol, source: SocketAddr) {
+        if proto == Protocol::Tcp && !self.routes.contains_key(&(proto, source)) {
+            self.net.close_tcp(source);
+        }
     }
 
     fn drive_timeouts(&mut self, now: Instant) {
@@ -880,11 +897,30 @@ impl Engine {
         if let Some(mut peer) = self.peers.remove(&id) {
             peer.rtc.disconnect();
             self.sessions.remove(&peer.session);
-            self.routes.retain(|_, v| *v != id);
+            self.drop_routes(id);
             if let Some(room) = self.rooms.get_mut(&peer.room) {
                 room.viewers.remove(&id);
             }
         }
+    }
+
+    /// Forgets where a peer's packets come from and closes its ICE-TCP connections,
+    /// so they free their slots now rather than after the idle timeout.
+    fn drop_routes(&mut self, id: PeerId) {
+        let net = &mut self.net;
+        self.routes.retain(|(proto, addr), v| {
+            if *v != id {
+                return true;
+            }
+            if *proto == Protocol::Tcp {
+                net.close_tcp(*addr);
+            }
+            false
+        });
+    }
+
+    fn tcp_routes(&self, id: PeerId) -> usize {
+        self.routes.iter().filter(|((proto, _), v)| *proto == Protocol::Tcp && **v == id).count()
     }
 
     fn close_room(&mut self, room_id: &str) {
@@ -897,7 +933,7 @@ impl Engine {
             if let Some(mut peer) = self.peers.remove(&id) {
                 peer.rtc.disconnect();
                 self.sessions.remove(&peer.session);
-                self.routes.retain(|_, v| *v != id);
+                self.drop_routes(id);
             }
         }
         let recorder = room.recorder.is_some();

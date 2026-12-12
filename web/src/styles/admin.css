@@ -217,3 +217,14 @@
 .meter span[data-level='high'] {
   background: var(--live);
 }
+
+.disk-space {
+  margin: 0 0 8px;
+}
+.disk-space-low {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-weight: 600;
+}

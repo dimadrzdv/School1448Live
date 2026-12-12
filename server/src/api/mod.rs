@@ -41,8 +41,11 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(CompressionLayer::new());
 
+    // Without Caddy (development, single binary) the server serves /media itself and
+    // applies the same check Caddy asks for through /api/media-access.
     let media = Router::new()
         .fallback_service(ServeDir::new(state.config.public_dir()))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), media_guard))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=3600"),
@@ -61,6 +64,82 @@ pub fn router(state: AppState) -> Router {
     }
 
     app.with_state(state)
+}
+
+async fn media_guard(
+    axum::extract::State(s): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match media_allowed(&s, req.uri().path(), req.headers()).await {
+        Ok(true) => next.run(req).await,
+        Ok(false) => ApiError::NotFound.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Whether a file under `/media` may be served. Archive files (`/rec/<id>/...`) are
+/// public only while their recording is ready and not hidden; an admin sees them all
+/// (the admin page shows thumbnails of hidden recordings). Posters are always public.
+/// `path` is the request path with or without the `/media` prefix, still URL-encoded.
+pub(crate) async fn media_allowed(s: &AppState, path: &str, headers: &axum::http::HeaderMap) -> ApiResult<bool> {
+    let Some(segments) = media_segments(path) else {
+        return Ok(false);
+    };
+    let Some(id) = recording_of(&segments) else {
+        return Ok(true);
+    };
+    Ok(db::recording_visible(&s.db, id).await? || crate::auth::is_admin(&s.db, headers).await?)
+}
+
+/// The recording id if the path points into `rec/<id>/`.
+fn recording_of(segments: &[String]) -> Option<&str> {
+    match segments {
+        [first, ..] if first != "rec" => None,
+        [_, id, ..] => Some(id),
+        // `/rec` or `/rec/` alone: no recording, and nothing to serve either.
+        _ => Some(""),
+    }
+}
+
+/// Splits a request path the way a file server resolves it: percent-decoded, empty and
+/// `.` segments dropped, `..` applied, an optional leading `media` removed. `None` for
+/// anything that cannot be decoded or climbs above the root, so the check never sees
+/// a different file than the one that would be served.
+fn media_segments(path: &str) -> Option<Vec<String>> {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let decoded = percent_decode(path)?;
+    let mut out: Vec<String> = Vec::new();
+    for seg in decoded.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            s => out.push(s.to_string()),
+        }
+    }
+    if out.first().is_some_and(|s| s == "media") {
+        out.remove(0);
+    }
+    Some(out)
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Client IP: the socket peer, or `X-Forwarded-For` from the trusted reverse proxy.
@@ -96,6 +175,31 @@ fn client_ip(peer: IpAddr, forwarded: Option<&str>, trust_proxy: bool) -> IpAddr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rec(path: &str) -> Option<Option<String>> {
+        media_segments(path).map(|s| recording_of(&s).map(str::to_string))
+    }
+
+    #[test]
+    fn media_paths_resolve_like_the_file_server() {
+        let some = |id: &str| Some(Some(id.to_string()));
+        assert_eq!(rec("/rec/abc/v0/index.m3u8"), some("abc"));
+        assert_eq!(rec("/media/rec/abc/master.m3u8?x=1"), some("abc"));
+        // Tricks that a file server would still resolve into rec/abc.
+        assert_eq!(rec("/media//rec/abc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/./rec/./abc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/posters/../rec/abc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/%72ec/%61bc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/rec%2Fabc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/rec/"), some(""));
+        // Not archive files.
+        assert_eq!(rec("/media/posters/s1.jpg"), Some(None));
+        assert_eq!(rec("/posters/s1.jpg"), Some(None));
+        // Undecodable or climbing out of the root: refused.
+        assert_eq!(rec("/media/../../etc/passwd"), None);
+        assert_eq!(rec("/media/rec/%zz/x"), None);
+        assert_eq!(rec("/media/rec/%ff/x"), None);
+    }
 
     #[test]
     fn forwarded_for_only_from_local_proxy() {

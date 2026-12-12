@@ -153,9 +153,11 @@ pub async fn create_session(db: &db::Db, secure: bool) -> Result<String> {
     Ok(session_cookie(&token, SESSION_TTL.as_secs(), secure))
 }
 
+/// Path `/`: archive files under `/media` check it too (hidden recordings, see
+/// `api::media_allowed`), not only the API.
 pub fn session_cookie(value: &str, max_age: u64, secure: bool) -> String {
     format!(
-        "{COOKIE_NAME}={value}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
+        "{COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
         if secure { "; Secure" } else { "" }
     )
 }
@@ -173,6 +175,14 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .filter_map(|kv| kv.trim().split_once('='))
         .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
+}
+
+/// Whether the request carries a valid admin session (without the origin check: for reads).
+pub async fn is_admin(db: &db::Db, headers: &HeaderMap) -> Result<bool> {
+    match cookie_token(headers) {
+        Some(token) => db::session_valid(db, &token_hash(&token)).await,
+        None => Ok(false),
+    }
 }
 
 /// The trusted-device token sent by this browser, if it is known and not expired.

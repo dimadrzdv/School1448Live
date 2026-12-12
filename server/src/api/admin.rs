@@ -84,10 +84,14 @@ async fn me(_admin: Admin) -> Json<Value> {
 async fn status(State(s): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
     let rooms = s.sfu.stats().await;
     let jobs = db::pending_job_count(&s.db).await?;
+    let disk = crate::util::disk_space(&s.config.data_dir);
     Ok(Json(json!({
         "rooms": rooms,
         "pendingJobs": jobs,
         "egressLimitBps": s.config.media.egress_limit_bps,
+        "diskFreeBytes": disk.map(|d| d.0),
+        "diskTotalBytes": disk.map(|d| d.1),
+        "diskLowBytes": crate::util::LOW_DISK_BYTES,
     })))
 }
 
@@ -170,6 +174,11 @@ async fn whip(
     let stream = db::get_stream(&s.db, &id).await?.ok_or(ApiError::NotFound)?;
     if stream.status == "ended" {
         return Err(ApiError::Conflict("Этот эфир уже завершён. Создайте новый.".into()));
+    }
+    if let Some((free, _)) = crate::util::disk_space(&s.config.data_dir)
+        && free < crate::util::LOW_DISK_BYTES
+    {
+        tracing::warn!(free_gb = free / 1_000_000_000, "мало места на диске: запись эфира может оборваться");
     }
     let new_rec = short_id(12);
     let target = RecordingTarget { recording_id: new_rec.clone(), dir: s.config.raw_dir().join(&new_rec) };

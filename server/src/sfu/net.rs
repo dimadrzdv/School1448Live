@@ -4,7 +4,8 @@
 //! The TCP listener faces the internet and every connection costs a file descriptor of
 //! the process that also serves HTTP, SQLite and ffmpeg. So connections are capped in
 //! total and per remote address, must open with STUN within seconds, and are closed
-//! when they go silent. A live browser never notices: it speaks STUN first and sends
+//! when they go silent. The engine also closes a connection whose first STUN request
+//! belongs to no session, and those of a session that ends. A live browser never notices: it speaks STUN first and sends
 //! consent checks every ~5 s plus RTCP all the time.
 
 use std::collections::HashMap;
@@ -55,6 +56,12 @@ impl Net {
     }
 
     pub fn on_tcp_closed(&mut self, addr: SocketAddr) {
+        self.tcp_out.remove(&addr);
+    }
+
+    /// Closes an ICE-TCP connection: its writer sees the queue end, the connection task
+    /// exits and frees its slot, and `TcpEvent::Closed` follows.
+    pub fn close_tcp(&mut self, addr: SocketAddr) {
         self.tcp_out.remove(&addr);
     }
 
