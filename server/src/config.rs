@@ -50,21 +50,16 @@ impl Config {
             .parse()
             .context("HTTP_ADDR")?;
         // Absolute, so paths handed to ffmpeg (concat lists) resolve correctly.
-        let data_dir =
-            std::path::absolute(PathBuf::from(var_or("DATA_DIR", "./data"))).context("DATA_DIR")?;
-        let web_dir = env::var("WEB_DIR")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let data_dir = std::path::absolute(PathBuf::from(var_or("DATA_DIR", "./data")))
+            .context("DATA_DIR")?;
+        let web_dir = env::var("WEB_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
 
         let admin_code_hash = match (env::var("ADMIN_CODE_HASH"), env::var("ADMIN_CODE")) {
             (Ok(h), _) if !h.trim().is_empty() => {
                 // Tolerate quotes copied from .env along with the value.
                 let h = h.trim().trim_matches('\'').trim_matches('"').to_string();
                 if !crate::auth::is_valid_hash(&h) {
-                    bail!(
-                        "ADMIN_CODE_HASH повреждён: получите новый командой `schoollive hash-code`"
-                    );
+                    bail!("ADMIN_CODE_HASH повреждён: получите новый командой `schoollive hash-code`");
                 }
                 h
             }
@@ -86,10 +81,8 @@ impl Config {
             .collect::<Vec<_>>();
         if allowed_origins.is_empty() {
             // Same .env as Caddy: the site's own addresses are the only legitimate origins.
-            allowed_origins = site_origins(
-                env::var("DOMAIN").ok().as_deref(),
-                env::var("LOCAL_HTTPS_HOST").ok().as_deref(),
-            );
+            allowed_origins =
+                site_origins(env::var("DOMAIN").ok().as_deref(), env::var("LOCAL_HTTPS_HOST").ok().as_deref());
         }
 
         let cookie_secure = bool_var("COOKIE_SECURE", true);
@@ -97,8 +90,9 @@ impl Config {
 
         let lan_ip = match env::var("MEDIA_LAN_IP").ok().filter(|s| !s.is_empty()) {
             Some(s) => s.parse().context("MEDIA_LAN_IP")?,
-            None => detect_lan_ip()
-                .context("Не удалось определить IP локальной сети, задайте MEDIA_LAN_IP")?,
+            None => detect_lan_ip().context(
+                "Не удалось определить IP локальной сети, задайте MEDIA_LAN_IP",
+            )?,
         };
         let public_ip = match env::var("MEDIA_PUBLIC_IP").ok().filter(|s| !s.is_empty()) {
             Some(s) => Some(s.parse().context("MEDIA_PUBLIC_IP")?),
@@ -154,11 +148,7 @@ fn site_origins(domain: Option<&str>, local_host: Option<&str>) -> Vec<String> {
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .map(|h| {
-            let origin = if h.contains("://") {
-                h.to_string()
-            } else {
-                format!("https://{h}")
-            };
+            let origin = if h.contains("://") { h.to_string() } else { format!("https://{h}") };
             // Browsers leave the default port out of Origin.
             let origin = origin.trim_end_matches('/');
             origin.strip_suffix(":443").unwrap_or(origin).to_string()
@@ -167,10 +157,7 @@ fn site_origins(domain: Option<&str>, local_host: Option<&str>) -> Vec<String> {
 }
 
 fn var_or(name: &str, default: &str) -> String {
-    env::var(name)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default.to_string())
+    env::var(name).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string())
 }
 
 fn bool_var(name: &str, default: bool) -> bool {
@@ -194,26 +181,14 @@ mod tests {
 
     #[test]
     fn origins_default_to_the_site_addresses() {
-        assert_eq!(
-            site_origins(Some("live.example.ru"), None),
-            ["https://live.example.ru"]
-        );
+        assert_eq!(site_origins(Some("live.example.ru"), None), ["https://live.example.ru"]);
         assert_eq!(
             site_origins(Some(" live.example.ru "), Some("192.168.1.10")),
             ["https://live.example.ru", "https://192.168.1.10"]
         );
-        assert_eq!(
-            site_origins(Some("https://live.example.ru/"), None),
-            ["https://live.example.ru"]
-        );
-        assert_eq!(
-            site_origins(Some("live.example.ru:443"), None),
-            ["https://live.example.ru"]
-        );
-        assert_eq!(
-            site_origins(Some("live.example.ru:8443"), None),
-            ["https://live.example.ru:8443"]
-        );
+        assert_eq!(site_origins(Some("https://live.example.ru/"), None), ["https://live.example.ru"]);
+        assert_eq!(site_origins(Some("live.example.ru:443"), None), ["https://live.example.ru"]);
+        assert_eq!(site_origins(Some("live.example.ru:8443"), None), ["https://live.example.ru:8443"]);
         assert!(site_origins(Some(""), None).is_empty());
         assert!(site_origins(None, None).is_empty());
     }
