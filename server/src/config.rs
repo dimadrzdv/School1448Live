@@ -32,12 +32,14 @@ pub struct MediaConfig {
     pub lan_ip: IpAddr,
     /// Public address reachable from the internet (advertised as srflx candidate).
     pub public_ip: Option<IpAddr>,
-    /// Upstream budget for viewers outside the local network, in bits per second.
+    /// Upstream budget for viewers outside the server's local network, in bits per second.
+    /// On a VPS that is every viewer.
     pub egress_limit_bps: u64,
     /// Seconds a live stream waits for its publisher to come back.
     pub reconnect_grace_secs: u64,
-    /// Maximum concurrent viewer sessions per public client IP (IPv6: per /64); 0 = unlimited.
-    /// Local-network addresses are not limited.
+    /// Maximum concurrent viewer sessions per public client IP (IPv6: per /64); 0 = unlimited
+    /// (the default: on a VPS the whole school reaches the server from one public IP).
+    /// Local-network addresses are never limited.
     pub max_viewers_per_ip: usize,
 }
 
@@ -102,7 +104,7 @@ impl Config {
             reconnect_grace_secs: var_or("RECONNECT_GRACE_SECS", "60")
                 .parse()
                 .context("RECONNECT_GRACE_SECS")?,
-            max_viewers_per_ip: var_or("MAX_VIEWERS_PER_IP", "20")
+            max_viewers_per_ip: var_or("MAX_VIEWERS_PER_IP", "0")
                 .parse()
                 .context("MAX_VIEWERS_PER_IP")?,
         };
