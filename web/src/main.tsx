@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { BrowserRouter, Link, Route, Routes } from 'react-router'
 import { StateCard } from './components/Cards'
 import { Layout } from './components/Layout'
+import { ADMIN_PATH } from './lib/admin-path'
 import { Home } from './pages/Home'
 import './styles/tokens.css'
 import './styles/app.css'
@@ -40,7 +41,7 @@ createRoot(document.getElementById('root')!).render(
             <Route path="schedule" element={<Schedule />} />
             <Route path="archive" element={<Archive />} />
             <Route path="archive/:id" element={<RecordingPage />} />
-            <Route path="admin" element={<Admin />} />
+            <Route path={ADMIN_PATH} element={<Admin />} />
             <Route path="*" element={<NotFound />} />
           </Route>
         </Routes>

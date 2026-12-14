@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { api } from '../api/client'
 import type { StreamInfo } from '../api/types'
+import { ADMIN_HREF } from '../lib/admin-path'
+import { qualityLabel } from '../lib/aspect'
 import { formatBitrate, formatDuration } from '../lib/format'
 import { Icon } from '../lib/icons'
 import { useViewerCount } from '../lib/live'
@@ -61,7 +63,7 @@ export function Studio() {
 
   // Admin only.
   useEffect(() => {
-    api.admin.me().catch(() => navigate('/admin', { replace: true }))
+    api.admin.me().catch(() => navigate(ADMIN_HREF, { replace: true }))
     api
       .stream(id)
       .then((s) => {
@@ -70,7 +72,7 @@ export function Studio() {
         if (s.startedAt && s.status !== 'scheduled') setLiveSince(s.startedAt)
         document.title = `Студия: ${s.title}`
       })
-      .catch(() => navigate('/admin', { replace: true }))
+      .catch(() => navigate(ADMIN_HREF, { replace: true }))
   }, [id, navigate])
 
   // Camera preview.
@@ -251,7 +253,7 @@ export function Studio() {
             несколько минут.
           </p>
           <div className="studio-done-actions">
-            <Link to="/admin" className="btn btn-white">
+            <Link to={ADMIN_HREF} className="btn btn-white">
               В панель администрации
             </Link>
           </div>
@@ -268,7 +270,7 @@ export function Studio() {
       <video ref={videoRef} className={facing === 'user' ? 'mirror' : ''} autoPlay playsInline muted />
 
       <div className="studio-top">
-        <Link to="/admin" className="studio-icon-btn" aria-label="Назад">
+        <Link to={ADMIN_HREF} className="studio-icon-btn" aria-label="Назад">
           <Icon name="arrowLeft" />
         </Link>
         <div className="studio-title">
@@ -298,7 +300,7 @@ export function Studio() {
       {state === 'live' && stats && (
         <div className={`studio-health ${stats.health}`}>
           <span className="dot" />
-          {healthLabel[stats.health]} · {stats.height ? `${stats.height}p` : ''} · {formatBitrate(stats.bitrate)}
+          {healthLabel[stats.health]} · {qualityLabel(stats.width, stats.height)} · {formatBitrate(stats.bitrate)}
           {stats.layers > 1 ? ` · ${stats.layers} слоя` : ''}
         </div>
       )}
@@ -330,7 +332,7 @@ export function Studio() {
               Перехватить эфир на это устройство
             </button>
           ) : error.code === 'auth' ? (
-            <Link to="/admin" className="btn btn-white btn-sm">
+            <Link to={ADMIN_HREF} className="btn btn-white btn-sm">
               Войти заново
             </Link>
           ) : (

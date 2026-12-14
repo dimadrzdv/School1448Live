@@ -8,6 +8,16 @@ const proxy = {
   '/api': { target: backend, changeOrigin: false },
   '/media': { target: backend, changeOrigin: false },
 }
+// Secret path of the admin page (ADMIN_PATH in .env, passed to the Docker build).
+// There is no link to it on the site. Without the variable it is /admin (development).
+const RESERVED_PATHS = ['live', 'schedule', 'archive', 'studio', 'api', 'media', 'assets', 'fonts', 'branding']
+const adminPath = (process.env.ADMIN_PATH ?? '').trim().replace(/^\/+|\/+$/g, '') || 'admin'
+if (adminPath !== 'admin' && (!/^[a-z0-9-]{6,64}$/.test(adminPath) || RESERVED_PATHS.includes(adminPath))) {
+  throw new Error(
+    `ADMIN_PATH="${adminPath}": нужны 6–64 символа из a-z, 0-9 и "-", и не ${RESERVED_PATHS.join(', ')}`,
+  )
+}
+
 // HTTPS for testing from a phone on the local network (scripts/phone-test.sh).
 const https =
   process.env.HTTPS_KEY && process.env.HTTPS_CERT
@@ -16,6 +26,7 @@ const https =
 
 export default defineConfig({
   plugins: [react()],
+  define: { __ADMIN_PATH__: JSON.stringify(adminPath) },
   server: {
     host: true,
     port: 5173,

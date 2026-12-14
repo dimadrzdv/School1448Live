@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
+use str0m::config::DtlsCert;
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
 use str0m::media::{KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid, Rid};
@@ -18,7 +19,7 @@ use super::{Answer, Command, LayerInfo, RecordingTarget, RoomStats, SfuError, Sf
 use crate::config::MediaConfig;
 use crate::media::mkv::VideoCodec;
 use crate::media::recorder::{RecMsg, RecorderHandle};
-use crate::util::{is_local_ip, secret_token};
+use crate::util::{ip_bucket, is_local_ip, secret_token};
 
 type PeerId = u64;
 
@@ -33,7 +34,14 @@ const RECORDER_SETTLE: Duration = Duration::from_millis(1500);
 /// The recorded layer gets a keyframe at least this often (HLS segments, seeking).
 const RECORD_GOP: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Viewer sessions still setting up (offer answered, ICE/DTLS not done yet).
+/// Real viewers finish in about a second, so this only stops floods of offers
+/// that never connect; connected viewers are not limited by it.
+const MAX_PENDING_VIEWERS: usize = 300;
 const COUNTS_EVERY: Duration = Duration::from_secs(2);
+/// ICE-TCP connections one session may use. A browser opens one per TCP candidate of
+/// ours (host, and the public address when it differs): two at most in practice.
+const MAX_TCP_PER_SESSION: usize = 4;
 const FAR: Duration = Duration::from_secs(3600);
 
 struct Peer {
@@ -44,7 +52,10 @@ struct Peer {
     next_timeout: Instant,
     connected: bool,
     created: Instant,
+    /// Address the HTTP request came from (for the phone: the address of its network).
     client_ip: IpAddr,
+    /// Media goes over ICE-TCP: the client's network blocks UDP to the media port.
+    tcp: bool,
 }
 
 enum Role {
@@ -116,6 +127,9 @@ pub struct Engine {
     routes: HashMap<(Protocol, SocketAddr), PeerId>,
     rooms: HashMap<String, Room>,
     candidates: Vec<Candidate>,
+    /// One certificate for every session: generating a key per offer is slow
+    /// and runs on this single thread.
+    dtls_cert: DtlsCert,
     next_id: PeerId,
     earliest: Instant,
     last_tick: Instant,
@@ -130,7 +144,7 @@ impl Engine {
         events: UnboundedSender<SfuEvent>,
     ) -> anyhow::Result<Self> {
         let local = SocketAddr::new(cfg.lan_ip, cfg.port);
-        let net = Net::bind(cfg.port, local).await?;
+        let net = Net::bind(cfg.port, local, cfg.max_viewers_per_ip).await?;
 
         let mut candidates = vec![
             Candidate::host(local, "udp")?,
@@ -154,6 +168,10 @@ impl Engine {
             max_viewers_per_ip = cfg.max_viewers_per_ip,
             "медиасервер запущен"
         );
+        let dtls_cert = str0m::crypto::from_feature_flags()
+            .dtls_provider
+            .generate_certificate()
+            .ok_or_else(|| anyhow::anyhow!("не удалось создать DTLS-сертификат"))?;
         let now = Instant::now();
         Ok(Engine {
             cfg,
@@ -165,6 +183,7 @@ impl Engine {
             routes: HashMap::new(),
             rooms: HashMap::new(),
             candidates,
+            dtls_cert,
             next_id: 1,
             earliest: now + FAR,
             last_tick: now,
@@ -220,8 +239,8 @@ impl Engine {
 
     fn on_command(&mut self, cmd: Command) {
         match cmd {
-            Command::Publish { stream_id, offer, recording, reclaim, takeover, reply } => {
-                let _ = reply.send(self.publish(stream_id, &offer, recording, reclaim, takeover));
+            Command::Publish { stream_id, offer, recording, reclaim, takeover, client_ip, reply } => {
+                let _ = reply.send(self.publish(stream_id, &offer, recording, reclaim, takeover, client_ip));
             }
             Command::View { stream_id, offer, client_ip, reply } => {
                 let _ = reply.send(self.view(stream_id, &offer, client_ip));
@@ -279,6 +298,7 @@ impl Engine {
             .enable_h264(true)
             .enable_vp8(true)
             .set_extension_map(exts)
+            .set_dtls_cert(self.dtls_cert.clone())
             .set_stats_interval(Some(Duration::from_secs(2)));
         if bwe.is_some() {
             builder = builder.enable_bwe(bwe);
@@ -306,6 +326,7 @@ impl Engine {
                 connected: false,
                 created: now,
                 client_ip,
+                tcp: false,
             },
         );
         self.sessions.insert(session.clone(), id);
@@ -319,6 +340,7 @@ impl Engine {
         recording: Option<RecordingTarget>,
         reclaim: Option<String>,
         takeover: bool,
+        client_ip: IpAddr,
     ) -> Result<Answer, SfuError> {
         if let Some(pid) = self.rooms.get(&stream_id).and_then(|r| r.publisher) {
             let room = &self.rooms[&stream_id];
@@ -341,12 +363,7 @@ impl Engine {
             self.remove_peer(old);
         }
 
-        let (id, session) = self.add_peer(
-            rtc,
-            &stream_id,
-            Role::Publisher { video_mid: None },
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        );
+        let (id, session) = self.add_peer(rtc, &stream_id, Role::Publisher { video_mid: None }, client_ip);
         let now = Instant::now();
         let room = self.rooms.entry(stream_id.clone()).or_insert_with(|| Room::new(now));
         room.publisher = Some(id);
@@ -396,11 +413,16 @@ impl Engine {
         if !self.rooms.contains_key(&stream_id) {
             return Err(SfuError::NotLive);
         }
-        let same_ip = self
-            .peers
-            .values()
-            .filter(|p| matches!(p.role, Role::Viewer(_)) && p.client_ip == client_ip)
-            .count();
+        let bucket = ip_bucket(client_ip);
+        let (mut same_ip, mut pending) = (0, 0);
+        for p in self.peers.values().filter(|p| matches!(p.role, Role::Viewer(_))) {
+            same_ip += usize::from(ip_bucket(p.client_ip) == bucket);
+            pending += usize::from(!p.connected);
+        }
+        if pending >= MAX_PENDING_VIEWERS {
+            tracing::warn!(ip = %client_ip, pending, "зритель не подключён: слишком много незавершённых подключений");
+            return Err(SfuError::Overloaded);
+        }
         if over_ip_limit(client_ip, same_ip, self.cfg.max_viewers_per_ip) {
             tracing::warn!(
                 ip = %client_ip,
@@ -443,6 +465,7 @@ impl Engine {
 
     fn on_packet(&mut self, proto: Protocol, source: SocketAddr, data: &[u8]) {
         let Ok(contents) = data.try_into() else {
+            self.reject_unrouted_tcp(proto, source);
             return;
         };
         let input = Input::Receive(
@@ -458,8 +481,13 @@ impl Engine {
             Some(id) => id,
             None => {
                 let Some(id) = self.peers.iter().find(|(_, p)| p.rtc.accepts(&input)).map(|(id, _)| *id) else {
+                    self.reject_unrouted_tcp(proto, source);
                     return;
                 };
+                if proto == Protocol::Tcp && self.tcp_routes(id) >= MAX_TCP_PER_SESSION {
+                    self.net.close_tcp(source);
+                    return;
+                }
                 self.routes.insert((proto, source), id);
                 id
             }
@@ -470,6 +498,14 @@ impl Engine {
                 peer.rtc.disconnect();
             }
         self.drive(id);
+    }
+
+    /// An ICE-TCP connection must belong to a session from its first STUN request on;
+    /// one that does not would only hold one of the limited slots until it goes idle.
+    fn reject_unrouted_tcp(&mut self, proto: Protocol, source: SocketAddr) {
+        if proto == Protocol::Tcp && !self.routes.contains_key(&(proto, source)) {
+            self.net.close_tcp(source);
+        }
     }
 
     fn drive_timeouts(&mut self, now: Instant) {
@@ -556,8 +592,11 @@ impl Engine {
                 }
             }
             Event::PeerStats(stats) => {
-                if let (Role::Viewer(v), Some(pair)) = (&mut peer.role, stats.selected_candidate_pair) {
-                    v.lan = is_local_ip(pair.remote.addr.ip());
+                if let Some(pair) = stats.selected_candidate_pair {
+                    peer.tcp = pair.protocol != Protocol::Udp;
+                    if let Role::Viewer(v) = &mut peer.role {
+                        v.lan = is_local_ip(pair.remote.addr.ip());
+                    }
                 }
             }
             _ => {}
@@ -858,11 +897,30 @@ impl Engine {
         if let Some(mut peer) = self.peers.remove(&id) {
             peer.rtc.disconnect();
             self.sessions.remove(&peer.session);
-            self.routes.retain(|_, v| *v != id);
+            self.drop_routes(id);
             if let Some(room) = self.rooms.get_mut(&peer.room) {
                 room.viewers.remove(&id);
             }
         }
+    }
+
+    /// Forgets where a peer's packets come from and closes its ICE-TCP connections,
+    /// so they free their slots now rather than after the idle timeout.
+    fn drop_routes(&mut self, id: PeerId) {
+        let net = &mut self.net;
+        self.routes.retain(|(proto, addr), v| {
+            if *v != id {
+                return true;
+            }
+            if *proto == Protocol::Tcp {
+                net.close_tcp(*addr);
+            }
+            false
+        });
+    }
+
+    fn tcp_routes(&self, id: PeerId) -> usize {
+        self.routes.iter().filter(|((proto, _), v)| *proto == Protocol::Tcp && **v == id).count()
     }
 
     fn close_room(&mut self, room_id: &str) {
@@ -875,7 +933,7 @@ impl Engine {
             if let Some(mut peer) = self.peers.remove(&id) {
                 peer.rtc.disconnect();
                 self.sessions.remove(&peer.session);
-                self.routes.retain(|_, v| *v != id);
+                self.drop_routes(id);
             }
         }
         let recorder = room.recorder.is_some();
@@ -892,12 +950,21 @@ impl Engine {
             .iter()
             .map(|(id, room)| {
                 let mut per_layer = [0u32; layers::LAYERS];
-                let (mut viewers, mut lan_viewers, mut egress) = (0, 0, 0);
+                let (mut viewers, mut lan_viewers, mut tcp_viewers, mut phone_network_viewers, mut egress) =
+                    (0, 0, 0, 0, 0);
+                let publisher = room.publisher.and_then(|p| self.peers.get(&p));
+                let phone_network = publisher.map(|p| ip_bucket(p.client_ip));
                 for vid in &room.viewers {
-                    if let Some(Peer { role: Role::Viewer(v), connected: true, .. }) = self.peers.get(vid) {
+                    if let Some(peer @ Peer { role: Role::Viewer(v), connected: true, .. }) = self.peers.get(vid) {
                         viewers += 1;
                         if v.lan {
                             lan_viewers += 1;
+                        }
+                        if peer.tcp {
+                            tcp_viewers += 1;
+                        }
+                        if phone_network == Some(ip_bucket(peer.client_ip)) {
+                            phone_network_viewers += 1;
                         }
                         if let Some(l) = v.video.current {
                             per_layer[l] += 1;
@@ -909,12 +976,12 @@ impl Engine {
                 }
                 RoomStats {
                     stream_id: id.clone(),
-                    publisher_connected: room
-                        .publisher
-                        .and_then(|p| self.peers.get(&p))
-                        .is_some_and(|p| p.connected),
+                    publisher_connected: publisher.is_some_and(|p| p.connected),
+                    publisher_tcp: publisher.is_some_and(|p| p.connected && p.tcp),
                     viewers,
                     lan_viewers,
+                    tcp_viewers,
+                    phone_network_viewers,
                     egress_bps: egress,
                     layers: room
                         .layers

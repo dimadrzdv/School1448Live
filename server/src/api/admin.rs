@@ -1,7 +1,7 @@
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -42,25 +42,33 @@ async fn login(
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
     auth::check_origin(&headers, &s.config.allowed_origins)?;
-    if let Some(wait) = s.limiter.check(ip) {
-        return Err(ApiError::TooManyAttempts(wait));
-    }
+    // A browser that logged in before has its own attempt budget (see LoginLimiter).
+    let device = auth::trusted_device(&s.db, &headers).await?;
+    let device_hash = device.as_deref().map(auth::token_hash);
+    let attempt = s.limiter.begin(ip, device_hash.as_deref()).map_err(ApiError::TooManyAttempts)?;
     let code = body.code.trim().to_string();
     let hash = s.config.admin_code_hash.clone();
-    // Argon2 is deliberately slow: keep it off the async workers.
-    let ok = tokio::task::spawn_blocking(move || auth::verify_code(&hash, &code))
-        .await
-        .map_err(|e| ApiError::Internal(e.into()))?;
+    // Argon2 is deliberately slow: keep it off the async workers, a few at a time.
+    let ok = {
+        let _slot = s.limiter.verify_slot().await;
+        tokio::task::spawn_blocking(move || auth::verify_code(&hash, &code))
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?
+    };
     if !ok {
-        s.limiter.fail(ip);
         tracing::warn!(%ip, "неверный код администрации");
         return Err(ApiError::Forbidden("Неверный код"));
     }
-    s.limiter.success(ip);
+    s.limiter.success(attempt);
     let _ = db::purge_sessions(&s.db).await;
-    let cookie = auth::create_session(&s.db, s.config.cookie_secure).await?;
-    tracing::info!(%ip, "вход администрации");
-    Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response())
+    let session = auth::create_session(&s.db, s.config.cookie_secure).await?;
+    let remembered = auth::remember_device(&s.db, device.as_deref(), s.config.cookie_secure).await?;
+    tracing::info!(%ip, known_device = device.is_some(), "вход администрации");
+    Ok((
+        AppendHeaders([(header::SET_COOKIE, session), (header::SET_COOKIE, remembered)]),
+        Json(json!({ "ok": true })),
+    )
+        .into_response())
 }
 
 async fn logout(State(s): State<AppState>, admin: Admin) -> ApiResult<Response> {
@@ -76,10 +84,14 @@ async fn me(_admin: Admin) -> Json<Value> {
 async fn status(State(s): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
     let rooms = s.sfu.stats().await;
     let jobs = db::pending_job_count(&s.db).await?;
+    let disk = crate::util::disk_space(&s.config.data_dir);
     Ok(Json(json!({
         "rooms": rooms,
         "pendingJobs": jobs,
         "egressLimitBps": s.config.media.egress_limit_bps,
+        "diskFreeBytes": disk.map(|d| d.0),
+        "diskTotalBytes": disk.map(|d| d.1),
+        "diskLowBytes": crate::util::LOW_DISK_BYTES,
     })))
 }
 
@@ -154,6 +166,7 @@ async fn whip(
     _admin: Admin,
     Path(id): Path<String>,
     Query(q): Query<WhipQuery>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     body: String,
 ) -> ApiResult<Response> {
@@ -162,9 +175,14 @@ async fn whip(
     if stream.status == "ended" {
         return Err(ApiError::Conflict("Этот эфир уже завершён. Создайте новый.".into()));
     }
+    if let Some((free, _)) = crate::util::disk_space(&s.config.data_dir)
+        && free < crate::util::LOW_DISK_BYTES
+    {
+        tracing::warn!(free_gb = free / 1_000_000_000, "мало места на диске: запись эфира может оборваться");
+    }
     let new_rec = short_id(12);
     let target = RecordingTarget { recording_id: new_rec.clone(), dir: s.config.raw_dir().join(&new_rec) };
-    let answer = s.sfu.publish(id.clone(), body, Some(target), q.reclaim, q.takeover).await?;
+    let answer = s.sfu.publish(id.clone(), body, Some(target), q.reclaim, q.takeover, ip).await?;
     let rec_id = db::start_stream(&s.db, &stream, &new_rec).await?;
     if rec_id != new_rec {
         tracing::debug!(recording = %rec_id, "продолжение существующей записи");

@@ -5,6 +5,7 @@ import type {
   StreamInfo,
   StreamInput,
 } from './types'
+import { viewerId } from '../lib/viewer'
 
 export class ApiError extends Error {
   constructor(
@@ -63,7 +64,10 @@ export const api = {
   recordings: (q: RecordingQuery = {}) => request<RecordingPage>(`/api/recordings${query(q)}`),
   recording: (id: string) => request<Recording>(`/api/recordings/${encodeURIComponent(id)}`),
   addView: (id: string) =>
-    request<void>(`/api/recordings/${encodeURIComponent(id)}/view`, { method: 'POST' }).catch(() => {}),
+    request<void>(`/api/recordings/${encodeURIComponent(id)}/view`, {
+      method: 'POST',
+      headers: { 'X-Viewer-Id': viewerId() },
+    }).catch(() => {}),
 
   admin: {
     login: (code: string) => request<{ ok: true }>('/api/admin/login', { method: 'POST', body: json({ code }) }),

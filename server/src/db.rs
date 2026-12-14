@@ -369,6 +369,16 @@ pub async fn delete_recording(db: &Db, id: &str) -> Result<bool> {
     Ok(r.rows_affected() > 0)
 }
 
+/// Whether a recording can be watched publicly (exists, ready, not hidden).
+pub async fn recording_visible(db: &Db, id: &str) -> Result<bool> {
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM recordings WHERE id = ? AND status = 'ready' AND hidden = 0")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.is_some())
+}
+
 pub async fn add_view(db: &Db, id: &str) -> Result<()> {
     sqlx::query("UPDATE recordings SET views = views + 1 WHERE id = ?")
         .bind(id)
@@ -526,6 +536,37 @@ pub async fn purge_sessions(db: &Db) -> Result<()> {
         .bind(now_ms())
         .execute(db)
         .await?;
+    sqlx::query("DELETE FROM trusted_devices WHERE expires_at < ?")
+        .bind(now_ms())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Trusted devices (browsers that logged in before; see auth::LoginLimiter)
+
+pub async fn device_valid(db: &Db, token_hash: &str) -> Result<bool> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT expires_at FROM trusted_devices WHERE token_hash = ?")
+        .bind(token_hash)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.is_some_and(|(exp,)| exp > now_ms()))
+}
+
+/// Adds a device or extends its expiry.
+pub async fn upsert_device(db: &Db, token_hash: &str, expires_at: i64) -> Result<()> {
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO trusted_devices (token_hash, created_at, last_used_at, expires_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (token_hash) DO UPDATE SET last_used_at = excluded.last_used_at, expires_at = excluded.expires_at",
+    )
+    .bind(token_hash)
+    .bind(now)
+    .bind(now)
+    .bind(expires_at)
+    .execute(db)
+    .await?;
     Ok(())
 }
 

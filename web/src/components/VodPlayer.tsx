@@ -1,13 +1,29 @@
 import { useEffect, useRef, useState } from 'react'
+import { qualityLabel, useVideoAspect } from '../lib/aspect'
 import { Icon } from '../lib/icons'
 
 interface Level {
   index: number
-  height: number
+  /** Short side, so portrait renditions sort and read like landscape ones. */
+  size: number
+  label: string
 }
 
-/** Archive player: native HLS on Safari/iOS, hls.js (loaded on demand) elsewhere. */
-export function VodPlayer({ src, poster, onPlay }: { src: string; poster?: string | null; onPlay?: () => void }) {
+/**
+ * Archive player: native HLS on Safari/iOS, hls.js (loaded on demand) elsewhere.
+ * `aspect` (the recording's width / height) shapes the box before the video loads.
+ */
+export function VodPlayer({
+  src,
+  poster,
+  aspect,
+  onPlay,
+}: {
+  src: string
+  poster?: string | null
+  aspect?: number | null
+  onPlay?: () => void
+}) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const hlsRef = useRef<any>(null)
   const [levels, setLevels] = useState<Level[]>([])
@@ -15,6 +31,7 @@ export function VodPlayer({ src, poster, onPlay }: { src: string; poster?: strin
   const [menu, setMenu] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const played = useRef(false)
+  const style = useVideoAspect(videoRef, src, aspect)
 
   useEffect(() => {
     const video = videoRef.current
@@ -45,11 +62,14 @@ export function VodPlayer({ src, poster, onPlay }: { src: string; poster?: strin
         enableWorker: true,
       })
       hlsRef.current = hls
-      hls.on(Hls.Events.MANIFEST_PARSED, (_e: unknown, data: { levels: { height: number }[] }) => {
+      hls.on(Hls.Events.MANIFEST_PARSED, (_e: unknown, data: { levels: { width: number; height: number }[] }) => {
         setLevels(
           data.levels
-            .map((l, index) => ({ index, height: l.height }))
-            .sort((a, b) => b.height - a.height),
+            .map((l, index) => {
+              const label = qualityLabel(l.width, l.height)
+              return { index, size: Number.parseInt(label, 10) || 0, label }
+            })
+            .sort((a, b) => b.size - a.size),
         )
       })
       hls.on(Hls.Events.LEVEL_SWITCHED, (_e: unknown, data: { level: number }) => {
@@ -83,7 +103,7 @@ export function VodPlayer({ src, poster, onPlay }: { src: string; poster?: strin
   }
 
   return (
-    <div className="player">
+    <div className="player" style={style}>
       <video
         ref={videoRef}
         controls
@@ -108,7 +128,7 @@ export function VodPlayer({ src, poster, onPlay }: { src: string; poster?: strin
       {levels.length > 1 && (
         <div className="quality" style={{ position: 'absolute', top: 12, right: 12, zIndex: 5 }}>
           <button className="quality-btn" onClick={() => setMenu((m) => !m)} aria-expanded={menu}>
-            {current === -1 ? 'Авто' : `${levels.find((l) => l.index === current)?.height ?? ''}p`}
+            {current === -1 ? 'Авто' : (levels.find((l) => l.index === current)?.label ?? '')}
           </button>
           {menu && (
             <div className="quality-menu" role="menu" style={{ top: 40, bottom: 'auto' }}>
@@ -122,7 +142,7 @@ export function VodPlayer({ src, poster, onPlay }: { src: string; poster?: strin
                   aria-checked={current === l.index}
                   onClick={() => choose(l.index)}
                 >
-                  {l.height}p {current === l.index && <Icon name="check" />}
+                  {l.label} {current === l.index && <Icon name="check" />}
                 </button>
               ))}
             </div>

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LayerPref, StreamInfo } from '../api/types'
+import { qualityLabel, useVideoAspect } from '../lib/aspect'
 import { formatBitrate } from '../lib/format'
 import { Icon } from '../lib/icons'
 import { useViewerCount } from '../lib/live'
@@ -25,6 +26,7 @@ export function LivePlayer({ stream }: { stream: StreamInfo }) {
   const [idle, setIdle] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
   const viewers = useViewerCount(stream.id, stream.viewers)
+  const aspect = useVideoAspect(videoRef, stream.id)
 
   useEffect(() => {
     const video = videoRef.current
@@ -117,6 +119,7 @@ export function LivePlayer({ stream }: { stream: StreamInfo }) {
     <div
       ref={wrapRef}
       className={`player${idle && playing && !menu ? ' idle' : ''}`}
+      style={aspect}
       onMouseMove={wake}
       onTouchStart={wake}
       onKeyDown={onKey}
@@ -172,7 +175,7 @@ export function LivePlayer({ stream }: { stream: StreamInfo }) {
             aria-haspopup="menu"
             aria-expanded={menu}
           >
-            {stats?.height ? `${stats.height}p` : 'HD'}
+            {qualityLabel(stats?.width, stats?.height) || 'HD'}
             {layer === 'auto' ? ' · авто' : ''}
           </button>
           {menu && (

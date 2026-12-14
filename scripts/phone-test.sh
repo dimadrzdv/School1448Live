@@ -58,7 +58,7 @@ a.btn,button{display:block;width:100%;box-sizing:border-box;text-align:center;pa
 <p id="status" class="status muted">Проверяем…</p>
 <button id="retry" type="button">Проверить снова</button></div>
 <div class="card"><h2>3. Открыть</h2>
-<a class="btn" href="https://$IP:5443/admin">Студия (вход администрации)</a>
+<a class="btn" href="https://$IP:5443/${ADMIN_PATH:-admin}">Студия (вход администрации)</a>
 <a class="btn" href="https://$IP:5443/">Сайт для зрителей</a>
 <p class="muted">Код администрации для разработки: <b>school1448</b></p></div>
 </main><script>

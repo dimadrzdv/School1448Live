@@ -20,8 +20,12 @@
 		}
 	}
 
-	# Archive files straight from disk (range requests, no proxy hop).
+	# Archive files straight from disk (range requests). The server is asked first
+	# whether the file may be served: hidden recordings are not public.
 	handle_path /media/* {
+		forward_auth 127.0.0.1:8080 {
+			uri /api/media-access
+		}
 		root * /srv/data/public
 		@playlist path *.m3u8
 		header @playlist Cache-Control "public, max-age=60"

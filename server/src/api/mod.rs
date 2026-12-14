@@ -41,8 +41,11 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(CompressionLayer::new());
 
+    // Without Caddy (development, single binary) the server serves /media itself and
+    // applies the same check Caddy asks for through /api/media-access.
     let media = Router::new()
         .fallback_service(ServeDir::new(state.config.public_dir()))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), media_guard))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=3600"),
@@ -63,6 +66,82 @@ pub fn router(state: AppState) -> Router {
     app.with_state(state)
 }
 
+async fn media_guard(
+    axum::extract::State(s): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match media_allowed(&s, req.uri().path(), req.headers()).await {
+        Ok(true) => next.run(req).await,
+        Ok(false) => ApiError::NotFound.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Whether a file under `/media` may be served. Archive files (`/rec/<id>/...`) are
+/// public only while their recording is ready and not hidden; an admin sees them all
+/// (the admin page shows thumbnails of hidden recordings). Posters are always public.
+/// `path` is the request path with or without the `/media` prefix, still URL-encoded.
+pub(crate) async fn media_allowed(s: &AppState, path: &str, headers: &axum::http::HeaderMap) -> ApiResult<bool> {
+    let Some(segments) = media_segments(path) else {
+        return Ok(false);
+    };
+    let Some(id) = recording_of(&segments) else {
+        return Ok(true);
+    };
+    Ok(db::recording_visible(&s.db, id).await? || crate::auth::is_admin(&s.db, headers).await?)
+}
+
+/// The recording id if the path points into `rec/<id>/`.
+fn recording_of(segments: &[String]) -> Option<&str> {
+    match segments {
+        [first, ..] if first != "rec" => None,
+        [_, id, ..] => Some(id),
+        // `/rec` or `/rec/` alone: no recording, and nothing to serve either.
+        _ => Some(""),
+    }
+}
+
+/// Splits a request path the way a file server resolves it: percent-decoded, empty and
+/// `.` segments dropped, `..` applied, an optional leading `media` removed. `None` for
+/// anything that cannot be decoded or climbs above the root, so the check never sees
+/// a different file than the one that would be served.
+fn media_segments(path: &str) -> Option<Vec<String>> {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let decoded = percent_decode(path)?;
+    let mut out: Vec<String> = Vec::new();
+    for seg in decoded.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            s => out.push(s.to_string()),
+        }
+    }
+    if out.first().is_some_and(|s| s == "media") {
+        out.remove(0);
+    }
+    Some(out)
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Client IP: the socket peer, or `X-Forwarded-For` from the trusted reverse proxy.
 pub struct ClientIp(pub IpAddr);
 
@@ -70,23 +149,70 @@ impl FromRequestParts<AppState> for ClientIp {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        if state.config.trust_proxy {
-            let forwarded = parts
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(',').next())
-                .and_then(|v| v.trim().parse().ok());
-            if let Some(ip) = forwarded {
-                return Ok(ClientIp(ip));
-            }
-        }
         let peer = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip())
             .unwrap_or(IpAddr::from([127, 0, 0, 1]));
-        Ok(ClientIp(peer))
+        let forwarded = parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
+        Ok(ClientIp(client_ip(peer, forwarded, state.config.trust_proxy)))
+    }
+}
+
+/// The proxy (Caddy on the same host) connects over loopback; a header from anyone
+/// else is ignored. The last entry is the one the proxy itself added, earlier ones
+/// may come from the client.
+fn client_ip(peer: IpAddr, forwarded: Option<&str>, trust_proxy: bool) -> IpAddr {
+    if !trust_proxy || !peer.is_loopback() {
+        return peer;
+    }
+    forwarded
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(peer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(path: &str) -> Option<Option<String>> {
+        media_segments(path).map(|s| recording_of(&s).map(str::to_string))
+    }
+
+    #[test]
+    fn media_paths_resolve_like_the_file_server() {
+        let some = |id: &str| Some(Some(id.to_string()));
+        assert_eq!(rec("/rec/abc/v0/index.m3u8"), some("abc"));
+        assert_eq!(rec("/media/rec/abc/master.m3u8?x=1"), some("abc"));
+        // Tricks that a file server would still resolve into rec/abc.
+        assert_eq!(rec("/media//rec/abc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/./rec/./abc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/posters/../rec/abc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/%72ec/%61bc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/rec%2Fabc/thumb.jpg"), some("abc"));
+        assert_eq!(rec("/media/rec/"), some(""));
+        // Not archive files.
+        assert_eq!(rec("/media/posters/s1.jpg"), Some(None));
+        assert_eq!(rec("/posters/s1.jpg"), Some(None));
+        // Undecodable or climbing out of the root: refused.
+        assert_eq!(rec("/media/../../etc/passwd"), None);
+        assert_eq!(rec("/media/rec/%zz/x"), None);
+        assert_eq!(rec("/media/rec/%ff/x"), None);
+    }
+
+    #[test]
+    fn forwarded_for_only_from_local_proxy() {
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        let outsider: IpAddr = "203.0.113.7".parse().unwrap();
+        let real: IpAddr = "198.51.100.2".parse().unwrap();
+        assert_eq!(client_ip(proxy, Some("198.51.100.2"), true), real);
+        // Spoofed entries before the proxy's own one are ignored.
+        assert_eq!(client_ip(proxy, Some("10.0.0.1, 198.51.100.2"), true), real);
+        assert_eq!(client_ip(outsider, Some("10.0.0.1"), true), outsider);
+        assert_eq!(client_ip(proxy, Some("198.51.100.2"), false), proxy);
+        assert_eq!(client_ip(proxy, Some("garbage"), true), proxy);
+        assert_eq!(client_ip(proxy, None, true), proxy);
     }
 }
 
@@ -129,7 +255,7 @@ impl IntoResponse for ApiError {
             ApiError::Sfu(SfuError::Busy) => StatusCode::CONFLICT,
             ApiError::Sfu(SfuError::TooManyViewers) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::Sfu(SfuError::BadOffer(_)) => StatusCode::BAD_REQUEST,
-            ApiError::Sfu(SfuError::Unavailable) => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Sfu(SfuError::Unavailable | SfuError::Overloaded) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 StatusCode::INTERNAL_SERVER_ERROR

@@ -2,7 +2,7 @@
 name = "schoollive"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 
 [dependencies]
 anyhow = "1.0.104"
@@ -11,6 +11,7 @@ axum = { version = "0.8.9", features = ["macros"] }
 bytes = "1.12.1"
 futures-util = "0.3.34"
 hex = "0.4.3"
+libc = "0.2.191"
 rand = "0.10.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

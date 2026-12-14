@@ -17,14 +17,19 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{ApiError, AppState};
 use crate::db;
-use crate::util::{now_ms, secret_token};
+use crate::util::{ip_bucket, is_local_ip, now_ms, secret_token};
 
 pub const COOKIE_NAME: &str = "sl_admin";
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+/// Long-lived cookie of a browser that has logged in before (see [`LoginLimiter`]).
+pub const DEVICE_COOKIE: &str = "sl_device";
+pub const DEVICE_TTL: Duration = Duration::from_secs(180 * 24 * 3600);
 
 const WINDOW: Duration = Duration::from_secs(15 * 60);
-const MAX_PER_IP: usize = 5;
+const MAX_PER_CLIENT: usize = 5;
 const MAX_GLOBAL: usize = 50;
+/// Argon2 needs ~19 MiB per check; this bounds memory and the guessing rate.
+const MAX_PARALLEL_VERIFY: usize = 2;
 
 pub fn hash_code(code: &str) -> Result<String> {
     Argon2::default()
@@ -48,48 +53,96 @@ pub fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-/// Failed login attempts per IP and in total, in a sliding window.
-#[derive(Default)]
+/// Login attempts per client and in total, in a sliding window.
+///
+/// A client is a trusted device (a browser that logged in successfully before and
+/// sends its `sl_device` cookie) or otherwise an address (IPv6: per /64). On a VPS
+/// the whole school shares one public address, so a pupil's wrong guesses must not
+/// lock out the administration's phone: a trusted device has its own budget and is
+/// subject to neither the address limit nor the global one. The code is still
+/// required. The global limit (against distributed guessing) also skips the local
+/// network.
+///
+/// An attempt is reserved before the code is checked, so parallel requests cannot
+/// slip past the limit while Argon2 runs.
 pub struct LoginLimiter {
     inner: Mutex<LimiterState>,
+    verify: tokio::sync::Semaphore,
+}
+
+impl Default for LoginLimiter {
+    fn default() -> Self {
+        LoginLimiter { inner: Mutex::default(), verify: tokio::sync::Semaphore::new(MAX_PARALLEL_VERIFY) }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Client {
+    Address(IpAddr),
+    /// Token hash of a trusted device.
+    Device(String),
 }
 
 #[derive(Default)]
 struct LimiterState {
-    per_ip: HashMap<IpAddr, Vec<Instant>>,
+    per_client: HashMap<Client, Vec<Instant>>,
     global: Vec<Instant>,
 }
 
+/// A reserved attempt; pass it back to [`LoginLimiter::success`] if the code was right.
+pub struct Attempt {
+    client: Client,
+    at: Instant,
+    global: bool,
+}
+
 impl LoginLimiter {
-    /// Returns seconds to wait if the client is currently blocked.
-    pub fn check(&self, ip: IpAddr) -> Option<u64> {
+    /// Reserves an attempt, or returns seconds to wait if the client is blocked.
+    /// `device` is the token hash of a trusted device, already checked against the database.
+    pub fn begin(&self, ip: IpAddr, device: Option<&str>) -> Result<Attempt, u64> {
+        let client = match device {
+            Some(hash) => Client::Device(hash.to_string()),
+            None => Client::Address(ip_bucket(ip)),
+        };
         let mut s = self.inner.lock().unwrap();
         let now = Instant::now();
         s.global.retain(|t| now.duration_since(*t) < WINDOW);
-        s.per_ip.retain(|_, v| {
+        s.per_client.retain(|_, v| {
             v.retain(|t| now.duration_since(*t) < WINDOW);
             !v.is_empty()
         });
-        let ip_list = s.per_ip.get(&ip).map(Vec::as_slice).unwrap_or(&[]);
-        let blocked_by = if ip_list.len() >= MAX_PER_IP {
-            ip_list.first().copied()
-        } else if s.global.len() >= MAX_GLOBAL {
-            s.global.first().copied()
-        } else {
-            None
-        };
-        blocked_by.map(|first| (WINDOW.saturating_sub(now.duration_since(first))).as_secs().max(1))
+
+        let wait = |first: Instant| WINDOW.saturating_sub(now.duration_since(first)).as_secs().max(1);
+        if let Some(list) = s.per_client.get(&client)
+            && list.len() >= MAX_PER_CLIENT
+        {
+            return Err(wait(list[0]));
+        }
+        let global = device.is_none() && !is_local_ip(ip);
+        if global && s.global.len() >= MAX_GLOBAL {
+            return Err(wait(s.global[0]));
+        }
+        s.per_client.entry(client.clone()).or_default().push(now);
+        if global {
+            s.global.push(now);
+        }
+        Ok(Attempt { client, at: now, global })
     }
 
-    pub fn fail(&self, ip: IpAddr) {
+    /// The code was right: the attempt is not counted.
+    pub fn success(&self, attempt: Attempt) {
         let mut s = self.inner.lock().unwrap();
-        let now = Instant::now();
-        s.per_ip.entry(ip).or_default().push(now);
-        s.global.push(now);
+        s.per_client.remove(&attempt.client);
+        if attempt.global
+            && let Some(i) = s.global.iter().position(|t| *t == attempt.at)
+        {
+            s.global.remove(i);
+        }
     }
 
-    pub fn success(&self, ip: IpAddr) {
-        self.inner.lock().unwrap().per_ip.remove(&ip);
+    /// Waits for a free Argon2 slot.
+    pub async fn verify_slot(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.verify.acquire().await.expect("semaphore is never closed")
     }
 }
 
@@ -100,22 +153,60 @@ pub async fn create_session(db: &db::Db, secure: bool) -> Result<String> {
     Ok(session_cookie(&token, SESSION_TTL.as_secs(), secure))
 }
 
+/// Path `/`: archive files under `/media` check it too (hidden recordings, see
+/// `api::media_allowed`), not only the API.
 pub fn session_cookie(value: &str, max_age: u64, secure: bool) -> String {
     format!(
-        "{COOKIE_NAME}={value}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
+        "{COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
         if secure { "; Secure" } else { "" }
     )
 }
 
 pub fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    cookie_value(headers, COOKIE_NAME)
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE_NAME)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
+}
+
+/// Whether the request carries a valid admin session (without the origin check: for reads).
+pub async fn is_admin(db: &db::Db, headers: &HeaderMap) -> Result<bool> {
+    match cookie_token(headers) {
+        Some(token) => db::session_valid(db, &token_hash(&token)).await,
+        None => Ok(false),
+    }
+}
+
+/// The trusted-device token sent by this browser, if it is known and not expired.
+pub async fn trusted_device(db: &db::Db, headers: &HeaderMap) -> Result<Option<String>> {
+    let Some(token) = cookie_value(headers, DEVICE_COOKIE) else {
+        return Ok(None);
+    };
+    // Tokens come from `secret_token`: 64 hex characters.
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    Ok(db::device_valid(db, &token_hash(&token)).await?.then_some(token))
+}
+
+/// Remembers this browser as a trusted device (a new token, or the current one with
+/// a fresh expiry) and returns the `Set-Cookie` value.
+pub async fn remember_device(db: &db::Db, current: Option<&str>, secure: bool) -> Result<String> {
+    let token = current.map_or_else(secret_token, str::to_string);
+    db::upsert_device(db, &token_hash(&token), now_ms() + DEVICE_TTL.as_millis() as i64).await?;
+    Ok(format!(
+        "{DEVICE_COOKIE}={token}; Path=/api/admin/login; HttpOnly; SameSite=Strict; Max-Age={}{}",
+        DEVICE_TTL.as_secs(),
+        if secure { "; Secure" } else { "" }
+    ))
 }
 
 /// Extractor that only succeeds for requests with a valid admin session.
@@ -167,16 +258,67 @@ mod tests {
     }
 
     #[test]
-    fn limiter_blocks_after_five_failures() {
+    fn limiter_blocks_after_five_attempts() {
         let l = LoginLimiter::default();
-        let ip: IpAddr = "10.0.0.7".parse().unwrap();
-        for _ in 0..MAX_PER_IP {
-            assert!(l.check(ip).is_none());
-            l.fail(ip);
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        // Reserved up front: attempts still being checked count too.
+        for _ in 0..MAX_PER_CLIENT {
+            assert!(l.begin(ip, None).is_ok());
         }
-        assert!(l.check(ip).is_some());
-        let other: IpAddr = "10.0.0.8".parse().unwrap();
-        assert!(l.check(other).is_none());
+        assert!(l.begin(ip, None).is_err());
+        assert!(l.begin("203.0.113.8".parse().unwrap(), None).is_ok());
+        // The same IPv6 /64 is one client.
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        for i in 0..MAX_PER_CLIENT {
+            assert!(l.begin(format!("2001:db8:1:2::{}", i + 10).parse().unwrap(), None).is_ok());
+        }
+        assert!(l.begin(a, None).is_err());
+    }
+
+    #[test]
+    fn success_is_not_counted() {
+        let l = LoginLimiter::default();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        for _ in 0..3 {
+            let a = l.begin(ip, None).unwrap();
+            l.success(a);
+        }
+        assert!(l.inner.lock().unwrap().global.is_empty());
+        for _ in 0..MAX_PER_CLIENT {
+            assert!(l.begin(ip, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn trusted_device_is_not_locked_out_by_its_network() {
+        let l = LoginLimiter::default();
+        let school: IpAddr = "198.51.100.1".parse().unwrap();
+        // Pupils on the school's address use up its budget and, from elsewhere, the global one.
+        for _ in 0..MAX_PER_CLIENT {
+            assert!(l.begin(school, None).is_ok());
+        }
+        for i in 0..MAX_GLOBAL - MAX_PER_CLIENT {
+            let ip: IpAddr = format!("203.0.{}.{}", i / 200, i % 200 + 1).parse().unwrap();
+            assert!(l.begin(ip, None).is_ok());
+        }
+        assert!(l.begin(school, None).is_err(), "school address is blocked");
+        assert!(l.begin("192.0.2.99".parse().unwrap(), None).is_err(), "unknown address is blocked");
+        assert!(l.begin("192.168.1.20".parse().unwrap(), None).is_ok(), "local network still works");
+        // The administration's phone, behind the same address, still gets in.
+        let attempt = l.begin(school, Some("phone")).expect("trusted device");
+        l.success(attempt);
+    }
+
+    #[test]
+    fn trusted_device_has_its_own_limit() {
+        let l = LoginLimiter::default();
+        let ip: IpAddr = "198.51.100.1".parse().unwrap();
+        for _ in 0..MAX_PER_CLIENT {
+            assert!(l.begin(ip, Some("phone")).is_ok());
+        }
+        assert!(l.begin(ip, Some("phone")).is_err(), "device is blocked after its own failures");
+        assert!(l.begin(ip, None).is_ok(), "its failures do not count against the address");
+        assert!(l.begin(ip, Some("laptop")).is_ok(), "another device is not affected");
     }
 
     #[test]

@@ -14,10 +14,16 @@ export function Admin() {
 
   useEffect(() => {
     document.title = 'Администрация · Школа 1448'
+    // The address is secret: keep it out of search engines.
+    const robots = document.createElement('meta')
+    robots.name = 'robots'
+    robots.content = 'noindex, nofollow'
+    document.head.appendChild(robots)
     api.admin
       .me()
       .then(() => setAuth('in'))
       .catch(() => setAuth('out'))
+    return () => robots.remove()
   }, [])
 
   if (auth === 'unknown') return <div className="container section" />
@@ -280,11 +286,12 @@ function StreamsTab() {
         <StreamForm submitLabel="Запланировать" onSubmit={create} onStartNow={startNow} />
       </section>
 
-      {status && status.rooms.length > 0 && (
+      {status && (
         <section className="card admin-card">
           <h2>
             <Icon name="server" /> Сервер
           </h2>
+          <DiskSpace status={status} />
           {status.rooms.map((r) => {
             const share = Math.min(1, r.egressBps / status.egressLimitBps)
             const title = streams?.find((s) => s.id === r.streamId)?.title ?? r.streamId
@@ -299,8 +306,17 @@ function StreamsTab() {
                 <div className="meta">
                   <span>
                     <Icon name="eye" />
-                    {viewersLabel(r.viewers)} (в школьной сети: {r.lanViewers})
+                    {viewersLabel(r.viewers)}
+                    {r.viewers > 0 &&
+                      ` (из сети телефона: ${r.phoneNetworkViewers}, по TCP: ${r.tcpViewers}` +
+                        (r.lanViewers > 0 ? `, в локальной сети: ${r.lanViewers}` : '') +
+                        ')'}
                   </span>
+                  {r.publisherConnected && (
+                    <span title="Как телефон передаёт видео на сервер">
+                      Телефон: {r.publisherTcp ? 'TCP (UDP закрыт, возможна задержка)' : 'UDP'}
+                    </span>
+                  )}
                   {r.videoCodec && <span>Кодек: {r.videoCodec}</span>}
                   {r.layers.map((l) => (
                     <span key={l.layer}>
@@ -308,7 +324,7 @@ function StreamsTab() {
                     </span>
                   ))}
                 </div>
-                <div className="meter" title="Загрузка интернет-канала школы">
+                <div className="meter" title="Сколько видео уходит зрителям, от лимита канала">
                   <span style={{ width: `${share * 100}%` }} data-level={share > 0.85 ? 'high' : share > 0.6 ? 'mid' : 'low'} />
                 </div>
                 <small className="muted">
@@ -415,6 +431,25 @@ function StreamsTab() {
 }
 
 // ---------------------------------------------------------------------------
+
+/** About 2–2.5 GB per hour of 1080p plus ~1 GB for the lower qualities. */
+const BYTES_PER_RECORDED_HOUR = 3.5e9
+
+function DiskSpace({ status }: { status: ServerStatus }) {
+  const free = status.diskFreeBytes
+  if (free == null) return null
+  const gb = (b: number) => `${(b / 1e9).toLocaleString('ru-RU', { maximumFractionDigits: free < 1e10 ? 1 : 0 })} ГБ`
+  const hours = Math.floor(free / BYTES_PER_RECORDED_HOUR)
+  const low = free < status.diskLowBytes
+  return (
+    <p className={low ? 'disk-space disk-space-low' : 'disk-space muted'}>
+      Свободно на диске: {gb(free)}
+      {status.diskTotalBytes ? ` из ${gb(status.diskTotalBytes)}` : ''} · хватит примерно на{' '}
+      {hours < 1 ? 'меньше часа' : `${hours} ч`} записи
+      {low && '. Удалите старые записи или увеличьте диск, иначе запись эфира может оборваться.'}
+    </p>
+  )
+}
 
 const STATUS_LABEL: Record<Recording['status'], string> = {
   recording: 'Идёт запись',

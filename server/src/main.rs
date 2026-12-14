@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
         let mut code = String::new();
         std::io::stdin().read_to_string(&mut code)?;
         let code = code.trim();
-        anyhow::ensure!(code.chars().count() >= 6, "код должен быть не короче 6 символов");
+        anyhow::ensure!(code.chars().count() >= 12, "код должен быть не короче 12 символов");
         eprintln!("Добавьте эту строку в .env:");
         println!("ADMIN_CODE_HASH='{}'", auth::hash_code(code)?);
         return Ok(());
@@ -44,6 +44,23 @@ async fn main() -> Result<()> {
     str0m::crypto::from_feature_flags().install_process_default();
 
     let config = Arc::new(Config::from_env()?);
+    if config.trust_proxy && !config.http_addr.ip().is_loopback() {
+        tracing::warn!(
+            addr = %config.http_addr,
+            "TRUST_PROXY включён, но HTTP слушает не только 127.0.0.1: X-Forwarded-For принимается \
+             только от прокси на этом же сервере"
+        );
+    }
+    if config.allowed_origins.is_empty() {
+        if config.cookie_secure {
+            tracing::warn!(
+                "ALLOWED_ORIGINS и DOMAIN не заданы: запросы администрации не проверяются на источник. \
+                 Укажите ALLOWED_ORIGINS=https://ваш-домен в .env"
+            );
+        }
+    } else {
+        tracing::info!(origins = ?config.allowed_origins, "разрешённые источники запросов администрации");
+    }
     for dir in [config.data_dir.clone(), config.raw_dir(), config.public_dir()] {
         std::fs::create_dir_all(&dir).with_context(|| format!("создание {}", dir.display()))?;
     }

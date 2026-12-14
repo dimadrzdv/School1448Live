@@ -66,7 +66,6 @@ export function Layout() {
             <a href="https://sch1448.mskobr.ru/" target="_blank" rel="noreferrer">
               Официальный сайт школы
             </a>
-            <Link to="/admin">Для администрации</Link>
           </div>
         </div>
       </footer>
